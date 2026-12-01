@@ -107,7 +107,15 @@ def select_n_top_elbow(
         return _clip_k(hi, k_min, k_max, n)
 
     # Work on ranks 0..hi-1 of the sorted curve
-    y = s[:hi]
+    y = s[:hi].copy()
+    fin = np.isfinite(y)
+    if not fin.any():
+        return _clip_k(k_min, k_min, k_max, n)
+    if not fin.all():
+        fin_min = float(np.min(y[fin]))
+        fin_max = float(np.max(y[fin]))
+        y = np.where(np.isposinf(y), fin_max, np.where(np.isneginf(y), fin_min, y))
+        y = np.where(np.isnan(y), fin_min, y)
     # normalize to [0,1] for geometry
     x = np.linspace(0.0, 1.0, hi)
     y0, y1 = y[0], y[-1]
@@ -620,29 +628,49 @@ def _prepare_structure_embedding(
     ad0.var_names = np.asarray(adata.var_names).astype(str)
     ad0.layers[layer_use] = ad0.X
 
+    from scfair._utils import _is_integer_counts_like
     from scfair.pp._highly_variable_genes import _loess_unsafe
 
+    is_int = bool(_is_integer_counts_like(Xc))
     n_hvg_use = min(int(n_hvg), ad0.n_vars)
-    if _loess_unsafe(ad0.n_obs, ad0.n_vars) is None:
+    if is_int:
+        if _loess_unsafe(ad0.n_obs, ad0.n_vars) is None:
+            sc.pp.highly_variable_genes(
+                ad0,
+                n_top_genes=n_hvg_use,
+                flavor="seurat_v3",
+                layer=layer_use,
+                subset=False,
+            )
+        if "highly_variable" not in ad0.var.columns:
+            mask = np.ones(ad0.n_vars, dtype=bool)
+        else:
+            mask = ad0.var["highly_variable"].to_numpy()
+            if not mask.any():
+                mask = np.ones(ad0.n_vars, dtype=bool)
+        # Use full-library size factors independent of the selected HVG budget.
+        # Drop the private counts layer before copying the normalized subset.
+        del ad0.layers[layer_use]
+        sc.pp.normalize_total(ad0, target_sum=1e4)
+        e = ad0[:, mask].copy()
+        sc.pp.log1p(e)
+    else:
+        # Already log-normalized / non-integer: do not run seurat_v3 or
+        # double-normalize/double-log1p.
+        del ad0.layers[layer_use]
         sc.pp.highly_variable_genes(
             ad0,
             n_top_genes=n_hvg_use,
-            flavor="seurat_v3",
-            layer=layer_use,
+            flavor="seurat",
             subset=False,
         )
-    if "highly_variable" not in ad0.var.columns:
-        mask = np.ones(ad0.n_vars, dtype=bool)
-    else:
-        mask = ad0.var["highly_variable"].to_numpy()
-        if not mask.any():
+        if "highly_variable" not in ad0.var.columns:
             mask = np.ones(ad0.n_vars, dtype=bool)
-    # Use full-library size factors independent of the selected HVG budget.
-    # Drop the private counts layer before copying the normalized subset.
-    del ad0.layers[layer_use]
-    sc.pp.normalize_total(ad0, target_sum=1e4)
-    e = ad0[:, mask].copy()
-    sc.pp.log1p(e)
+        else:
+            mask = ad0.var["highly_variable"].to_numpy()
+            if not mask.any():
+                mask = np.ones(ad0.n_vars, dtype=bool)
+        e = ad0[:, mask].copy()
     n_pcs = min(30, e.n_vars - 1, e.n_obs - 1)
     if n_pcs < 2:
         return None, {
@@ -794,16 +822,11 @@ def _structure_features_from_embedding(
         DEFAULT_DEPTH,
         _embedding_3d,
         default_bandwidth,
-        knn_density,
-        knn_graph,
         population_count_from_embedding,
     )
 
     n_boot = max(1, int(stability_n_boot))
 
-    # Work on a shallow-ish copy of obs so parallel seeds don't clobber
-    # each other's Leiden keys if we ever thread this; embeddings stay shared.
-    e = e.copy()
     sc.tl.leiden(
         e,
         resolution=float(intermediate_resolution),
@@ -871,46 +894,21 @@ def _structure_features_from_embedding(
             "density_depth_sensitivity": None,
         }
     bw = default_bandwidth(X3.shape[0])
-    nbrs = knn_graph(X3, min(15, X3.shape[0] - 1))
-    rho = knn_density(X3, bw)
-    n = rho.size
-    order = np.argsort(-rho, kind="stable")
-    rank = np.empty(n, dtype=np.int64)
-    rank[order] = np.arange(n)
-    parent = np.full(n, -1, dtype=np.int64)
-    valleys: list[float] = []
-
-    def find(x: int) -> int:
-        root = x
-        while parent[root] != root:
-            root = parent[root]
-        while parent[x] != root:
-            parent[x], x = root, parent[x]
-        return root
-
-    for i in order:
-        higher = nbrs[i][rank[nbrs[i]] < rank[i]]
-        if higher.size == 0:
-            parent[i] = i
-            continue
-        ri = find(int(higher[np.argmin(rank[higher])]))
-        parent[i] = ri
-        for j in higher:
-            rj = find(int(j))
-            if rj == ri:
-                continue
-            lo, hi = (rj, ri) if rho[rj] < rho[ri] else (ri, rj)
-            v = float((rho[lo] - rho[i]) / max(rho[lo], 1e-12))
-            valleys.append(max(0.0, min(1.0, v)))
-            if v < DEFAULT_DEPTH:
-                parent[lo] = hi
-            ri = find(i)
-
-    arr = np.asarray(valleys, dtype=float)
-    finite_valleys = arr[np.isfinite(arr)]
+    k_graph_use = max(1, min(15, X3.shape[0] - 1))
+    res = population_count_from_embedding(
+        X3,
+        depth=DEFAULT_DEPTH,
+        bandwidth=bw,
+        k_graph=k_graph_use,
+        _return_valleys=True,
+    )
+    if isinstance(res, tuple):
+        est, valleys = res
+    else:
+        est, valleys = res, np.empty(0, dtype=float)
+    finite_valleys = valleys[np.isfinite(valleys)] if valleys.size else np.empty(0, dtype=float)
     valley_median = float(np.median(finite_valleys)) if finite_valleys.size else float("nan")
     valley_mean = float(np.mean(finite_valleys)) if finite_valleys.size else float("nan")
-    est = population_count_from_embedding(X3, depth=DEFAULT_DEPTH, bandwidth=bw)
     return {
         "n_obs": int(n_obs),
         "n_leiden": int(len(active)),
@@ -924,7 +922,7 @@ def _structure_features_from_embedding(
         "min_stability": min_stab,
         "stability_n_boot": n_boot,
         "bandwidth": int(bw) if bw is not None else None,
-        "reason": "ok",
+        "reason": "ok" if est.n_populations is not None else str(est.reason),
         "density_confidence": str(est.confidence),
         "density_depth_sensitivity": est.depth_sensitivity,
     }
@@ -1241,6 +1239,20 @@ def estimate_n_top_structure(
     if feature_kwargs:
         logger.debug("estimate_n_top_structure ignoring kwargs %s", feature_kwargs)
 
+    # Pre-resolve fine mode from known n_types before the per-seed loop so
+    # per_seed_k and k_from_agg evaluate under the same hvg_mode.
+    if (hvg_mode is None or str(hvg_mode).lower() == "auto") and n_types is not None:
+        from scfair.pp._diagnosis import resolve_hvg_mode
+
+        _pre_mode = resolve_hvg_mode(
+            mode="auto",
+            n_obs=int(getattr(adata, "n_obs", 0) or 0) or None,
+            n_types=n_types,
+            label_key=label_key,
+        )["mode"]
+        if _pre_mode == "fine":
+            hvg_mode = "fine"
+
     # Each seed rebuilds its own HVG@2000 + PCA + neighbors graph.
     # (The shared-graph variant is available via _prepare_structure_embedding
     # + _structure_features_from_embedding directly, for callers who explicitly
@@ -1341,9 +1353,10 @@ def estimate_n_top_structure(
         k_max=k_max,
         n_genes=n_genes_eff,
     )
-    if str(hvg_mode).lower() == "fine" and int(k) < 2000:
+    k_fine = _clip_k(2000, k_min, k_max, n_genes_eff)
+    if str(hvg_mode).lower() == "fine" and int(k) < k_fine:
         # _clip_k already respects k_max / n_genes (do not bypass user ceiling).
-        k = _clip_k(2000, k_min, k_max, n_genes_eff)
+        k = k_fine
         k_source = f"{k_source}+fine_mode_floor:{int(k)}"
     k_source = _annotate_k_bound_clamp(
         int(k),

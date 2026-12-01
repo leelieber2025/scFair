@@ -249,6 +249,10 @@ def _store_raw_counts(
         _finalize()
         return
 
+    if adata.X is None:
+        raise ValueError(
+            f"adata.X is None and layers[{layer!r}] is not available; cannot store raw counts."
+        )
     if not _is_integer_counts_like(adata.X):
         logger.warning(
             "adata.X does not look like raw integer counts. "
@@ -322,21 +326,39 @@ def _restore_full_genes_from_snapshot(
                 "Pass options=HVGOptions(store_raw=True) before subset=True, "
                 "or keep raw counts in layers['counts'] / adata.raw."
             )
-        var_df = pd.DataFrame(index=pd.Index(var_names, name=adata.var_names.name))
+        var_idx = pd.Index(var_names, name=adata.var_names.name)
+        var_df = pd.DataFrame(index=var_idx)
+        if raw_is_superset and hasattr(raw_attr, "var") and raw_attr.var is not None:
+            for col in raw_attr.var.columns:
+                var_df[col] = raw_attr.var[col].to_numpy()
+        elif len(var_idx) == adata.n_vars and np.array_equal(
+            var_idx.astype(str), adata.var_names.astype(str)
+        ):
+            var_df = adata.var.copy()
         new = ad.AnnData(X=X_full, obs=adata.obs.copy(), var=var_df)
         if layer not in new.layers:
             new.layers[layer] = X_full.copy() if hasattr(X_full, "copy") else X_full
         for key in adata.obsm:
             new.obsm[key] = adata.obsm[key].copy()
+        for key in adata.obsp:
+            new.obsp[key] = adata.obsp[key].copy()
+        new.uns = dict(adata.uns)
         _clear_log_preprocess_metadata(new)
         return new
     X_full, var_names = aligned
-    var_df = pd.DataFrame(index=pd.Index(var_names, name=adata.var_names.name))
+    var_idx = pd.Index(var_names, name=adata.var_names.name)
+    var_df = pd.DataFrame(index=var_idx)
+    if len(var_idx) == adata.n_vars and np.array_equal(
+        var_idx.astype(str), adata.var_names.astype(str)
+    ):
+        var_df = adata.var.copy()
     new = ad.AnnData(X=X_full, obs=adata.obs.copy(), var=var_df)
     if layer not in new.layers:
         new.layers[layer] = X_full.copy() if hasattr(X_full, "copy") else X_full
     for key in adata.obsm:
         new.obsm[key] = adata.obsm[key].copy()
+    for key in adata.obsp:
+        new.obsp[key] = adata.obsp[key].copy()
 
     new_uns = dict(adata.uns)
     meta = new_uns.get(UNS_KEY)
@@ -430,7 +452,8 @@ def _restore_raw_counts(
 
     if layer in adata.layers and getattr(adata.layers[layer], "shape", (0, 0))[1] == adata.n_vars:
         raw = adata.layers[layer].copy()
-        raw_gene_list = adata.uns.get(UNS_KEY, {}).get("raw_gene_list")
+        uns_meta = adata.uns.get(UNS_KEY)
+        raw_gene_list = uns_meta.get("raw_gene_list") if isinstance(uns_meta, dict) else None
         if (
             raw_gene_list is not None
             and len(raw_gene_list) == adata.n_vars
@@ -461,9 +484,51 @@ def _count_matrices_equal(left: Any, right: Any) -> bool:
 
     if left.shape != right.shape:
         return False
-    if sparse.issparse(left) or sparse.issparse(right):
-        return (sparse.csr_matrix(left) != sparse.csr_matrix(right)).nnz == 0
+    left_sp = sparse.issparse(left)
+    right_sp = sparse.issparse(right)
+    if left_sp and right_sp:
+        if left is right:
+            return True
+        if np.all(np.isfinite(left.data)) and np.all(np.isfinite(right.data)):
+            diff = left.tocsr() - right.tocsr()
+            diff.eliminate_zeros()
+            return diff.nnz == 0
+        return (left.tocsr() != right.tocsr()).nnz == 0
+    if left_sp or right_sp:
+        sp, arr = (left, np.asarray(right)) if left_sp else (right, np.asarray(left))
+        sp_csr = sp.tocsr(copy=True)
+        sp_csr.sum_duplicates()
+        sp_csr.eliminate_zeros()
+        if int(np.count_nonzero(arr)) != int(sp_csr.nnz):
+            return False
+        return bool(np.array_equal(sp_csr.toarray(), arr))
     return bool(np.array_equal(left, right))
+
+
+def _align_raw_attr_counts(adata: Any) -> Any | None:
+    """Return integer-like ``adata.raw.X`` column-aligned to ``adata.var_names`` (supports superset)."""
+    import scipy.sparse as sparse
+
+    raw_attr = getattr(adata, "raw", None)
+    if raw_attr is None or getattr(raw_attr, "X", None) is None or not hasattr(raw_attr, "var_names"):
+        return None
+    if int(getattr(raw_attr, "n_obs", raw_attr.X.shape[0])) != int(adata.n_obs):
+        return None
+    if not _is_integer_counts_like(raw_attr.X):
+        return None
+    raw_var = pd.Index(np.asarray(raw_attr.var_names).astype(str))
+    cur_var = pd.Index(adata.var_names.astype(str))
+    if not raw_var.is_unique or not cur_var.is_unique:
+        return None
+    if raw_var.size == cur_var.size and np.array_equal(raw_var, cur_var):
+        return raw_attr.X
+    col_idx = raw_var.get_indexer(cur_var)
+    if (col_idx < 0).any():
+        return None
+    Xr = raw_attr.X
+    if sparse.issparse(Xr):
+        return Xr[:, col_idx]
+    return np.asarray(Xr)[:, col_idx]
 
 
 def _prepare_counts_layer(
@@ -473,6 +538,7 @@ def _prepare_counts_layer(
     counts_layer: str = "counts",
     store_raw: bool | str = False,
     snapshot_path: str | None = None,
+    expect_integer: bool = True,
 ) -> str:
     """Ensure a usable counts layer exists; optionally write uns raw_snapshot.
 
@@ -616,20 +682,17 @@ def _prepare_counts_layer(
         return INTERNAL_COUNTS_LAYER
 
     # No usable counts layer. Prefer real integer counts in layers[counts_layer]
-    # (.X integer, or recoverable from adata.raw). Never permanently write
-    # log-normalized / non-integer .X as layers['counts'] — scvi-tools and
-    # scanpy treat that name as raw UMI counts.
+    # (.X integer, or recoverable from adata.raw — including a gene superset).
+    # Never permanently write log-normalized / non-integer .X as layers['counts']
+    # — scvi-tools and scanpy treat that name as raw UMI counts.
     x_int = _is_integer_counts_like(adata.X)
-    raw_attr = getattr(adata, "raw", None)
-    raw_ok = (
-        raw_attr is not None
-        and _is_integer_counts_like(raw_attr.X)
-        and raw_attr.shape[1] == adata.n_vars
-        and hasattr(raw_attr, "var_names")
-        and np.array_equal(raw_attr.var_names, adata.var_names)
-    )
-    if x_int or raw_ok:
+    raw_aligned = None if x_int else _align_raw_attr_counts(adata)
+    if x_int or raw_aligned is not None:
         if sidecar:
+            if not x_int and raw_aligned is not None:
+                adata.layers[counts_layer] = (
+                    raw_aligned.copy() if hasattr(raw_aligned, "copy") else raw_aligned
+                )
             _store_raw_counts(
                 adata,
                 layer=counts_layer,
@@ -648,21 +711,28 @@ def _prepare_counts_layer(
         # Default path: do not invent a public layers['counts'] (downstream
         # tools treat that name as raw UMI counts). Stage internally; the
         # HVG caller pops INTERNAL_COUNTS_LAYER after the run.
-        src = adata.X if x_int else raw_attr.X
+        src = adata.X if x_int else raw_aligned
         adata.layers[INTERNAL_COUNTS_LAYER] = src.copy() if hasattr(src, "copy") else src
         return INTERNAL_COUNTS_LAYER
 
+    if adata.X is None:
+        raise ValueError(
+            "adata.X is None and no usable counts layer or adata.raw was found. "
+            "Pass layer= pointing at an existing layer or populate adata.X."
+        )
+
     # Non-integer .X, no raw recovery: stage on the internal key only (same
     # policy as a count mismatch). Caller pops INTERNAL_COUNTS_LAYER.
-    warnings.warn(
-        f"No integer counts layer found and .X does not look like raw counts. "
-        f"Using .X for this call via internal layer {INTERNAL_COUNTS_LAYER!r}; "
-        f"not writing layers[{counts_layer!r}] (downstream tools treat that "
-        f"name as raw UMI counts). Pass layer= or keep raw counts in "
-        f"layers[{counts_layer!r}] / .X before normalize/log1p.",
-        UserWarning,
-        stacklevel=3,
-    )
+    if expect_integer:
+        warnings.warn(
+            f"No integer counts layer found and .X does not look like raw counts. "
+            f"Using .X for this call via internal layer {INTERNAL_COUNTS_LAYER!r}; "
+            f"not writing layers[{counts_layer!r}] (downstream tools treat that "
+            f"name as raw UMI counts). Pass layer= or keep raw counts in "
+            f"layers[{counts_layer!r}] / .X before normalize/log1p.",
+            UserWarning,
+            stacklevel=3,
+        )
     adata.layers[INTERNAL_COUNTS_LAYER] = adata.X.copy()
     if sidecar:
         ondisk = sidecar == "ondisk"

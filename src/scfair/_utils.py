@@ -57,6 +57,8 @@ def _is_integer_counts_like(
 
     if sparse.issparse(X):
         data = X.data
+        if np.issubdtype(data.dtype, np.complexfloating):
+            return False
         if data.size == 0:
             return True
         if not np.all(np.isfinite(data)):
@@ -64,6 +66,8 @@ def _is_integer_counts_like(
         vals = data
     else:
         arr = np.asarray(X)
+        if np.issubdtype(arr.dtype, np.complexfloating):
+            return False
         if arr.dtype == object or not np.issubdtype(arr.dtype, np.number):
             raise TypeError(
                 f"count matrix is not a numeric array (dtype={arr.dtype!r}, "
@@ -292,7 +296,8 @@ def resolve_aligned_raw_counts(
             )
             continue
 
-        raw_gene_list = adata.uns.get(UNS_KEY, {}).get("raw_gene_list")
+        uns_meta = adata.uns.get(UNS_KEY)
+        raw_gene_list = uns_meta.get("raw_gene_list") if isinstance(uns_meta, dict) else None
         if raw_gene_list is not None and source_name.startswith("layers"):
             stored = np.asarray(raw_gene_list)
             current = adata.var_names.to_numpy()

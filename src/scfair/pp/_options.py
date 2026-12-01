@@ -6,7 +6,7 @@ live here and are passed as ``options=HVGOptions(...)``.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Mapping
 
 import pandas as pd
@@ -97,7 +97,7 @@ class HVGOptions:
 
     def merged(self, **overrides: Any) -> HVGOptions:
         """Return a copy with non-None overrides applied (``None`` skips)."""
-        data = asdict(self)
+        data = {f.name: getattr(self, f.name) for f in fields(self)}
         for k, v in overrides.items():
             if k not in data:
                 raise TypeError(f"unknown HVGOptions field: {k!r}")

@@ -113,6 +113,42 @@ class GranularityEstimate:
 _KNN_DIST_FLOOR = 1e-12
 
 
+def _density_from_k_dist(dist_k: np.ndarray, dim: int) -> np.ndarray:
+    """Compute normalized adaptive kNN density from k-th neighbor distances."""
+    r = np.maximum(np.asarray(dist_k, dtype=float), _KNN_DIST_FLOOR)
+    dim_i = max(int(dim), 1)
+    # Avoid overflow to inf for very small r and high d before the floor bites.
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        rho = 1.0 / np.power(r, float(dim_i))
+    rho = np.asarray(rho, dtype=float)
+    finite = np.isfinite(rho) & (rho > 0)
+    if not np.any(finite):
+        # Fully degenerate (should be rare after the distance floor).
+        return np.ones(r.shape[0], dtype=float)
+    rho = np.where(finite, rho, 0.0)
+    m = float(rho.max())
+    if m <= 0.0 or not np.isfinite(m):
+        return np.ones(r.shape[0], dtype=float)
+    return rho / m
+
+
+def _knn_graph_and_density(
+    X: np.ndarray, k_graph: int, k_density: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute both kNN merge graph and adaptive kNN density in a single query."""
+    from sklearn.neighbors import NearestNeighbors
+
+    n = int(X.shape[0])
+    kg = int(max(1, min(int(k_graph), n - 1)))
+    kd = int(max(1, min(int(k_density), n - 1)))
+    k_max = max(kg, kd)
+    nn = NearestNeighbors(n_neighbors=k_max + 1).fit(X)
+    dist, idx = nn.kneighbors(X)
+    nbrs = idx[:, 1 : kg + 1]
+    rho = _density_from_k_dist(dist[:, kd], int(X.shape[1]))
+    return nbrs, rho
+
+
 def knn_density(X: np.ndarray, k: int) -> np.ndarray:
     """Adaptive kNN density on an embedding, normalized to max 1.
 
@@ -127,36 +163,28 @@ def knn_density(X: np.ndarray, k: int) -> np.ndarray:
     """
     from sklearn.neighbors import NearestNeighbors
 
-    k = int(min(k, X.shape[0] - 1))
+    k = int(max(1, min(int(k), X.shape[0] - 1)))
     nn = NearestNeighbors(n_neighbors=k + 1).fit(X)
     dist, _ = nn.kneighbors(X)
-    r = np.maximum(dist[:, k].astype(float, copy=False), _KNN_DIST_FLOOR)
-    dim = max(int(X.shape[1]), 1)
-    # Avoid overflow to inf for very small r and high d before the floor bites.
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        rho = 1.0 / np.power(r, float(dim))
-    rho = np.asarray(rho, dtype=float)
-    finite = np.isfinite(rho) & (rho > 0)
-    if not np.any(finite):
-        # Fully degenerate (should be rare after the distance floor).
-        return np.ones(X.shape[0], dtype=float)
-    rho = np.where(finite, rho, 0.0)
-    m = float(rho.max())
-    if m <= 0.0 or not np.isfinite(m):
-        return np.ones(X.shape[0], dtype=float)
-    return rho / m
+    return _density_from_k_dist(dist[:, k], int(X.shape[1]))
 
 
 def knn_graph(X: np.ndarray, k: int) -> np.ndarray:
     from sklearn.neighbors import NearestNeighbors
 
-    k = int(min(k, X.shape[0] - 1))
+    k = int(max(1, min(int(k), X.shape[0] - 1)))
     nn = NearestNeighbors(n_neighbors=k + 1).fit(X)
     _, idx = nn.kneighbors(X)
     return idx[:, 1:]
 
 
-def merge_peaks(rho: np.ndarray, nbrs: np.ndarray, depth: float) -> np.ndarray:
+def merge_peaks(
+    rho: np.ndarray,
+    nbrs: np.ndarray,
+    depth: float,
+    *,
+    return_valleys: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """ToMATo: assign every cell to a density peak, merging shallow passes.
 
     Cells are visited in descending density. A cell with no denser neighbor
@@ -170,6 +198,7 @@ def merge_peaks(rho: np.ndarray, nbrs: np.ndarray, depth: float) -> np.ndarray:
     rank = np.empty(n, dtype=np.int64)
     rank[order] = np.arange(n)
     parent = np.full(n, -1, dtype=np.int64)
+    valleys: list[float] | None = [] if return_valleys else None
 
     def find(x: int) -> int:
         root = x
@@ -185,17 +214,23 @@ def merge_peaks(rho: np.ndarray, nbrs: np.ndarray, depth: float) -> np.ndarray:
         if higher.size == 0:
             parent[i] = i  # local maximum: a candidate population
             continue
-        ri = find(higher[np.argmin(rank[higher])])
+        ri = find(int(higher[np.argmin(rank[higher])]))
         parent[i] = ri
         for j in higher:
-            rj = find(j)
+            rj = find(int(j))
             if rj == ri:
                 continue
             lo, hi = (rj, ri) if rho[rj] < rho[ri] else (ri, rj)
-            if (rho[lo] - rho[i]) / max(float(rho[lo]), 1e-12) < depth:
+            v = float((rho[lo] - rho[i]) / max(float(rho[lo]), 1e-12))
+            if valleys is not None:
+                valleys.append(max(0.0, min(1.0, v)))
+            if v < depth:
                 parent[lo] = hi  # pass too shallow: one population
             ri = find(i)
-    return np.array([find(i) for i in range(n)], dtype=np.int64)
+    labels = np.array([find(i) for i in range(n)], dtype=np.int64)
+    if valleys is not None:
+        return labels, np.asarray(valleys, dtype=float)
+    return labels
 
 
 def default_bandwidth(n_obs: int) -> int:
@@ -206,13 +241,97 @@ def default_bandwidth(n_obs: int) -> int:
 # ---------------------------------------------------------------------------
 # public entry points
 # ---------------------------------------------------------------------------
+def _population_count_and_valleys(
+    embedding: np.ndarray,
+    *,
+    depth: float = DEFAULT_DEPTH,
+    bandwidth: int | None = None,
+    k_graph: int = DEFAULT_K_GRAPH,
+) -> tuple[GranularityEstimate, np.ndarray]:
+    """Compute both :class:`GranularityEstimate` and ToMATo valley depths in one pass."""
+    depth_f = float(depth)
+    if not np.isfinite(depth_f) or depth_f < 0.0 or depth_f > 1.0:
+        raise ValueError(f"depth must be a finite float in [0, 1], got {depth!r}.")
+    k_graph_i = int(k_graph)
+    if k_graph_i < 1:
+        raise ValueError(f"k_graph must be >= 1, got {k_graph!r}.")
+    if bandwidth is not None and int(bandwidth) < 1:
+        raise ValueError(f"bandwidth must be >= 1 or None, got {bandwidth!r}.")
+
+    X = np.asarray(embedding, dtype=float)
+    if X.ndim != 2 or X.shape[0] == 0 or X.shape[1] == 0:
+        k_out = int(bandwidth) if bandwidth is not None else MIN_BANDWIDTH
+        return (
+            GranularityEstimate(None, "too_few_cells", depth=depth_f, bandwidth=k_out),
+            np.empty(0, dtype=float),
+        )
+
+    k = int(bandwidth) if bandwidth is not None else default_bandwidth(X.shape[0])
+    if X.shape[0] < k + 2:
+        return (
+            GranularityEstimate(None, "too_few_cells", depth=depth_f, bandwidth=k),
+            np.empty(0, dtype=float),
+        )
+    if not np.all(np.isfinite(X)):
+        raise ValueError("embedding contains NaN or Inf values.")
+
+    nbrs, rho = _knn_graph_and_density(X, k_graph_i, k)
+    # Near-flat density (duplicates / collapsed embedding): merge_peaks with
+    # NaNs used to never merge and inflate n_pop while still reporting high
+    # confidence. Force low confidence when the field has no usable contrast.
+    rho_finite = bool(np.all(np.isfinite(rho)))
+    rho_span = float(np.nanmax(rho) - np.nanmin(rho)) if rho.size else 0.0
+    density_degenerate = (not rho_finite) or rho_span < 1e-12
+    if not rho_finite:
+        rho = np.nan_to_num(np.asarray(rho, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+        m = float(rho.max()) if rho.size else 0.0
+        rho = (rho / m) if m > 0 else np.ones(X.shape[0], dtype=float)
+
+    labels, valleys = merge_peaks(rho, nbrs, depth_f, return_valleys=True)
+    n_pop = int(pd.unique(labels).size)
+
+    # Depth-perturbation margin: the same field at looser / stricter merges.
+    # reason="ok" alone is not a reliability claim — if the count swings with
+    # depth, the density field is not resolving stable valleys.
+    depth_lo = min(depth_f, max(0.05, depth_f * 0.5))
+    depth_hi = max(depth_f, min(0.95, depth_f * 1.5))
+    n_loose = int(pd.unique(merge_peaks(rho, nbrs, depth_lo)).size)
+    n_strict = int(pd.unique(merge_peaks(rho, nbrs, depth_hi)).size)
+    sensitivity = int(n_loose - n_strict)
+    if density_degenerate:
+        confidence = "low"
+    elif sensitivity <= 0 and n_pop >= 2:
+        confidence = "high"
+    elif sensitivity <= 2:
+        confidence = "moderate"
+    else:
+        confidence = "low"
+    # Single blob is always low-confidence as a multi-type claim.
+    if n_pop < 2:
+        confidence = "low"
+
+    est = GranularityEstimate(
+        n_populations=n_pop,
+        reason="degenerate_density" if density_degenerate else "ok",
+        labels=labels,
+        bandwidth=k,
+        depth=depth_f,
+        confidence=confidence,
+        depth_sensitivity=sensitivity,
+        n_populations_loose=n_loose,
+        n_populations_strict=n_strict,
+    )
+    return est, valleys
+
+
 def population_count_from_embedding(
     embedding: np.ndarray,
     *,
     depth: float = DEFAULT_DEPTH,
     bandwidth: int | None = None,
     k_graph: int = DEFAULT_K_GRAPH,
-) -> GranularityEstimate:
+    _return_valleys: bool = False,
+) -> GranularityEstimate | tuple[GranularityEstimate, np.ndarray]:
     """How many populations the embedding's density field resolves.
 
     Parameters
@@ -233,58 +352,15 @@ def population_count_from_embedding(
     -------
     GranularityEstimate
     """
-    X = np.asarray(embedding, dtype=float)
-    k = int(bandwidth) if bandwidth is not None else default_bandwidth(X.shape[0])
-    if X.ndim != 2 or X.shape[0] < k + 2:
-        return GranularityEstimate(None, "too_few_cells", depth=depth, bandwidth=k)
-
-    nbrs = knn_graph(X, k_graph)
-    rho = knn_density(X, k)
-    # Near-flat density (duplicates / collapsed embedding): merge_peaks with
-    # NaNs used to never merge and inflate n_pop while still reporting high
-    # confidence. Force low confidence when the field has no usable contrast.
-    rho_finite = bool(np.all(np.isfinite(rho)))
-    rho_span = float(np.nanmax(rho) - np.nanmin(rho)) if rho.size else 0.0
-    density_degenerate = (not rho_finite) or rho_span < 1e-12
-    if not rho_finite:
-        rho = np.nan_to_num(np.asarray(rho, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
-        m = float(rho.max()) if rho.size else 0.0
-        rho = (rho / m) if m > 0 else np.ones(X.shape[0], dtype=float)
-
-    labels = merge_peaks(rho, nbrs, depth)
-    n_pop = int(pd.unique(labels).size)
-
-    # Depth-perturbation margin: the same field at looser / stricter merges.
-    # reason="ok" alone is not a reliability claim — if the count swings with
-    # depth, the density field is not resolving stable valleys.
-    depth_lo = max(0.05, float(depth) * 0.5)
-    depth_hi = min(0.95, float(depth) * 1.5)
-    n_loose = int(pd.unique(merge_peaks(rho, nbrs, depth_lo)).size)
-    n_strict = int(pd.unique(merge_peaks(rho, nbrs, depth_hi)).size)
-    sensitivity = int(n_loose - n_strict)
-    if density_degenerate:
-        confidence = "low"
-    elif sensitivity <= 0 and n_pop >= 2:
-        confidence = "high"
-    elif sensitivity <= 2:
-        confidence = "moderate"
-    else:
-        confidence = "low"
-    # Single blob is always low-confidence as a multi-type claim.
-    if n_pop < 2:
-        confidence = "low"
-
-    return GranularityEstimate(
-        n_populations=n_pop,
-        reason="degenerate_density" if density_degenerate else "ok",
-        labels=labels,
-        bandwidth=k,
+    est, valleys = _population_count_and_valleys(
+        embedding,
         depth=depth,
-        confidence=confidence,
-        depth_sensitivity=sensitivity,
-        n_populations_loose=n_loose,
-        n_populations_strict=n_strict,
+        bandwidth=bandwidth,
+        k_graph=k_graph,
     )
+    if _return_valleys:
+        return est, valleys
+    return est
 
 
 def _embedding_3d(
@@ -303,8 +379,11 @@ def _embedding_3d(
     """
     import scanpy as sc
 
-    key = neighbors_key or "neighbors"
-    if key not in adata.uns and "connectivities" not in adata.obsp:
+    if neighbors_key is not None:
+        has_graph = neighbors_key in adata.uns
+    else:
+        has_graph = "neighbors" in adata.uns or "connectivities" in adata.obsp
+    if not has_graph:
         warnings.warn(
             "estimate_n_populations needs a neighbor graph; run "
             "sc.pp.neighbors(adata) first (or pass embedding=...). "

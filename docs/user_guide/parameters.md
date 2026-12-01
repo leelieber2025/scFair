@@ -9,7 +9,7 @@ Main arguments of {func}`scfair.pp.highly_variable_genes`. Signatures:
 |-----------|---------|-------|
 | `n_top_genes` | `"auto"` | Structure-aware base size. Pass an int to lock it. |
 | `flavor` | `"seurat_v3"` | Global ranking; same family as scanpy |
-| `layer` | `None` | Counts layer. Default prepares / uses `layers["counts"]` |
+| `layer` | `None` | Counts layer. Default uses existing `layers["counts"]` or stages counts internally (`store_raw=True` writes `layers["counts"]`) |
 | `balance_method` | `"append"` | `"append"` (base + tail) or `"none"` (exact size) |
 | `mode` | `"auto"` | Size preset for auto / default budgets |
 | `marker_genes` / `marker_mode` | `None` | Optional forced markers |

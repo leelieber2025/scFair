@@ -52,7 +52,7 @@ BalanceMethod = Literal["append", "none"]
 # Auto strategies accepted by the product entry point.
 _AUTO_STRATEGIES = frozenset({"auto", "structure"})
 
-# Recoverable failures for HVG paths (not KeyboardInterrupt / SystemExit).
+# Recoverable failures for HVG paths (not KeyboardInterrupt / SystemExit / MemoryError).
 _RECOVERABLE_ERRORS: tuple[type[BaseException], ...] = (
     ImportError,
     ModuleNotFoundError,
@@ -60,7 +60,6 @@ _RECOVERABLE_ERRORS: tuple[type[BaseException], ...] = (
     TypeError,
     RuntimeError,
     ArithmeticError,
-    MemoryError,
     FloatingPointError,
     np.linalg.LinAlgError,
 )
@@ -211,7 +210,11 @@ def highly_variable_genes(
     marker_extra = bool(opt.marker_extra)
     global_score = opt.global_score
     span = float(opt.span)
+    if not np.isfinite(span) or span <= 0.0 or span > 1.0:
+        raise ValueError(f"span must be a finite float in (0, 1], got {opt.span!r}.")
     n_bins = int(opt.n_bins)
+    if n_bins < 1:
+        raise ValueError(f"n_bins must be >= 1, got {opt.n_bins!r}.")
     min_mean = float(opt.min_mean)
     max_mean = float(opt.max_mean)
     min_disp = float(opt.min_disp)
@@ -255,10 +258,17 @@ def highly_variable_genes(
             raise ValueError(f"structure_n_seeds must be >= 1, got {structure_n_seeds_opt}.")
 
     mode_arg = "auto" if mode is None else mode
+    n_types_pre: int | None = None
+    if label_key and label_key in getattr(adata, "obs", {}):
+        from ._diagnosis import count_label_types
+
+        n_types_pre = count_label_types(adata.obs[label_key])
+    # Do not pass `adata` here: reading adata.uns['scfair']['hvg'] would leak
+    # a stale rule_branch from a previous HVG run into this call.
     mode_info = resolve_hvg_mode(
-        adata,
+        None,
         mode=str(mode_arg),
-        label_key=label_key,
+        n_types=n_types_pre,
         n_obs=int(getattr(adata, "n_obs", 0) or 0) or None,
     )
     hvg_mode = str(mode_info["mode"])
@@ -342,7 +352,12 @@ def highly_variable_genes(
         )
 
     if not inplace:
-        adata = adata.copy()
+        adata = _slim_copy_for_non_inplace(
+            adata,
+            layer=layer,
+            batch_key=batch_key,
+            label_key=label_key,
+        )
 
     # Reject a bad batch column before Scanpy runs. Otherwise seurat_v3
     # failures (NaN, empty categories) are swallowed as a flavor fallback,
@@ -358,6 +373,7 @@ def highly_variable_genes(
             counts_layer="counts",
             store_raw=effective_store_raw,
             snapshot_path=snapshot_path,
+            expect_integer=(flavor in _COUNTS_FLAVORS),
         )
         counts_validate_info = _validate_counts_matrix(
             adata,
@@ -465,12 +481,22 @@ def highly_variable_genes(
             )
 
         if global_score is not None:
-            gs = pd.Series(global_score).reindex(adata.var_names)
-            if gs.isna().all():
+            gs = pd.to_numeric(pd.Series(global_score), errors="coerce").reindex(adata.var_names)
+            gs_arr = gs.to_numpy(dtype=float)
+            fin_mask = np.isfinite(gs_arr)
+            if not fin_mask.any():
                 raise ValueError(
-                    "global_score does not align with adata.var_names (all NaN after reindex)."
+                    "global_score does not align with adata.var_names (no finite values after reindex)."
                 )
-            global_scores = gs.fillna(float(np.nanmin(gs.to_numpy())))
+            fin_min = float(np.min(gs_arr[fin_mask]))
+            fin_max = float(np.max(gs_arr[fin_mask]))
+            gs_clean = np.where(
+                np.isposinf(gs_arr),
+                fin_max + 1.0,
+                np.where(np.isneginf(gs_arr), fin_min - 1.0, gs_arr),
+            )
+            gs_clean = np.where(np.isnan(gs_clean), fin_min, gs_clean)
+            global_scores = pd.Series(gs_clean, index=adata.var_names, dtype=float)
             global_rank = global_scores.rank(ascending=False, method="average")
             top_mask = global_rank <= n_top_request
             adata.var["highly_variable"] = top_mask.to_numpy()
@@ -506,6 +532,9 @@ def highly_variable_genes(
                 else int(PRODUCT_STRUCTURE_N_SEEDS)
             )
             try:
+                _struct_mode = (
+                    "auto" if str(mode_arg).lower().strip() == "auto" else hvg_mode
+                )
                 n_final, structure_detail = estimate_n_top_structure(
                     adata,
                     counts_layer=counts_layer,
@@ -516,14 +545,14 @@ def highly_variable_genes(
                     n_genes=int(adata.n_vars),
                     n_seeds=n_seeds_struct,
                     progress=show,
-                    hvg_mode=hvg_mode if hvg_mode != "balanced" else "auto",
+                    hvg_mode=_struct_mode,
                     n_types=n_types_struct,
                     label_key=label_key,
                 )
                 mode_info = resolve_hvg_mode(
-                    adata,
+                    None,
                     mode=str(mode_arg),
-                    label_key=label_key,
+                    n_types=n_types_struct,
                     n_obs=int(adata.n_obs),
                     n_density_pops=(structure_detail.get("features") or {}).get("n_density_pops"),
                     rule_branch=structure_detail.get("rule_branch"),
@@ -543,8 +572,9 @@ def highly_variable_genes(
                 elif user_append_budget is None and mode_info.get("append_budget") is not None:
                     append_budget = int(mode_info["append_budget"])
                     append_budget_requested = int(append_budget)
-                if hvg_mode == "fine" and int(n_final) < 2000 and int(n_final) < int(adata.n_vars):
-                    n_final = min(2000, int(adata.n_vars), int(n_top_max))
+                _fine_target = min(2000, int(adata.n_vars), int(n_top_max))
+                if hvg_mode == "fine" and int(n_final) < _fine_target:
+                    n_final = _fine_target
                     structure_detail = dict(structure_detail)
                     structure_detail["hvg_mode"] = hvg_mode
                     structure_detail["n_top_selected"] = int(n_final)
@@ -566,8 +596,9 @@ def highly_variable_genes(
                     ) from exc
                 warnings.warn(msg, UserWarning, stacklevel=2)
                 logger.warning(msg)
-                n_final = min(2000, int(adata.n_vars), int(n_top_max))
-                n_final = max(int(n_top_min), int(n_final))
+                from ._auto_n import _clip_k
+
+                n_final = _clip_k(2000, int(n_top_min), int(n_top_max), int(adata.n_vars))
                 structure_detail = {
                     "fallback_reason": "structure_auto_n_failed→2000",
                     "structure_error": str(exc),
@@ -681,11 +712,13 @@ def highly_variable_genes(
         n_markers_present = (
             0 if marker_genes is None else int(sum(str(g) in var_set for g in marker_genes))
         )
-        from dataclasses import asdict as _asdict
+        from dataclasses import fields as _fields
 
         from .._version import __version__ as _scfair_version
 
-        options_resolved = {k: v for k, v in _asdict(opt).items() if k != "global_score"}
+        options_resolved = {
+            f.name: getattr(opt, f.name) for f in _fields(opt) if f.name != "global_score"
+        }
         options_resolved["global_score"] = "injected" if global_score is not None else None
 
         meta: dict[str, Any] = {
@@ -900,6 +933,35 @@ def _progress_default(adata: Any, *, n_top_is_auto: bool = False) -> bool:
     return bool(n_obs >= 10_000 or n_obs * n_vars >= 5e7)
 
 
+def _slim_copy_for_non_inplace(
+    adata: Any,
+    *,
+    layer: str | None,
+    batch_key: str | None,
+    label_key: str | None,
+) -> Any:
+    """Build a lightweight AnnData copy for ``inplace=False`` without copying obsm/obsp/extra layers."""
+    import anndata as ad
+
+    obs_cols = [c for c in (batch_key, label_key) if c and c in adata.obs.columns]
+    obs_df = adata.obs.loc[:, obs_cols].copy() if obs_cols else pd.DataFrame(index=adata.obs.index)
+    var_df = adata.var.copy()
+    X_copy = adata.X.copy() if adata.X is not None and hasattr(adata.X, "copy") else adata.X
+    slim = ad.AnnData(X=X_copy, obs=obs_df, var=var_df)
+    keep_layers: set[str] = set()
+    if layer is not None and layer in adata.layers:
+        keep_layers.add(layer)
+    elif "counts" in adata.layers:
+        keep_layers.add("counts")
+    for lk in keep_layers:
+        mat = adata.layers[lk]
+        slim.layers[lk] = mat.copy() if hasattr(mat, "copy") else mat
+    raw_attr = getattr(adata, "raw", None)
+    if raw_attr is not None and layer is None and "counts" not in slim.layers:
+        slim.raw = raw_attr.to_adata() if hasattr(raw_attr, "to_adata") else raw_attr
+    return slim
+
+
 def _validate_batch_key(adata: Any, batch_key: str | None) -> None:
     """Reject missing, empty, or all-NA batch columns before Scanpy sees them.
 
@@ -922,10 +984,17 @@ def _validate_batch_key(adata: Any, batch_key: str | None) -> None:
         s_use = s.cat.remove_unused_categories()
     else:
         s_use = s
-    n_batches = int(pd.Series(s_use).nunique(dropna=True))
+    vc = pd.Series(s_use).value_counts(dropna=True)
+    n_batches = int(len(vc))
     if n_batches < 2:
         raise ValueError(
             f"batch_key={batch_key!r} has {n_batches} non-empty batch(es); need at least 2."
+        )
+    if int(vc.min()) < 2:
+        tiny = [str(k) for k, v in vc.items() if int(v) < 2][:5]
+        raise ValueError(
+            f"batch_key={batch_key!r} has batch(es) with fewer than 2 cells ({tiny}); "
+            "per-batch HVG requires at least 2 cells per batch."
         )
     if isinstance(s.dtype, pd.CategoricalDtype) and not s_use.cat.categories.equals(
         s.cat.categories
@@ -1136,11 +1205,14 @@ def _validate_counts_matrix(
         )
 
     # Integer-like check (log-normalized .X snapshotted as "counts" is a
-    # common footgun). Surface as UserWarning + record; strict → raise.
+    # common footgun for count flavors). Surface as UserWarning + record;
+    # strict → raise. Log-based flavors (seurat, cell_ranger) expect
+    # log-transformed data and must not warn/fail on non-integer values.
     is_int = bool(_is_integer_counts_like(X))
     info["counts_integer_like"] = is_int
     warn_codes: list[str] = []
-    if not is_int:
+    expects_counts = flavor is None or flavor in _COUNTS_FLAVORS
+    if not is_int and expects_counts:
         msg = (
             f"counts matrix {where} does not look like raw integer counts "
             "(values are non-integer or fractional). seurat_v3 / "
@@ -1428,12 +1500,23 @@ def _batch_merge_scores(
         if col in var.columns:
             sec = pd.to_numeric(var[col], errors="coerce")
             sec = sec.reindex(adata.var_names)
-            sec_f = sec.fillna(float(np.nanmin(sec.to_numpy())) - 1.0 if sec.notna().any() else 0.0)
-            sec_arr = sec_f.to_numpy()
-            sec_min = float(np.nanmin(sec_arr)) if sec_f.notna().any() else 0.0
-            sec_max = float(np.nanmax(sec_arr)) if sec_f.notna().any() else 0.0
+            sec_raw = sec.to_numpy(dtype=float)
+            finite_mask = np.isfinite(sec_raw)
+            if finite_mask.any():
+                fin_min = float(np.min(sec_raw[finite_mask]))
+                fin_max = float(np.max(sec_raw[finite_mask]))
+                sec_clean = np.where(
+                    np.isposinf(sec_raw),
+                    fin_max + 1.0,
+                    np.where(np.isneginf(sec_raw), fin_min - 1.0, sec_raw),
+                )
+                sec_clean = np.where(np.isnan(sec_clean), fin_min - 1.0, sec_clean)
+            else:
+                sec_clean = np.zeros_like(sec_raw, dtype=float)
+            sec_min = float(np.min(sec_clean)) if sec_clean.size else 0.0
+            sec_max = float(np.max(sec_clean)) if sec_clean.size else 0.0
             span = (sec_max - sec_min) + 1.0
-            return nbatches * span + (sec_f - sec_min)
+            return pd.Series(nbatches.to_numpy() * span + (sec_clean - sec_min), index=adata.var_names)
     return nbatches
 
 

@@ -26,7 +26,7 @@ def _drop_missing_labels(labels: Any) -> pd.Series:
     """String labels with empty / missing tokens removed."""
     s_raw = pd.Series(labels)
     present = s_raw.notna()
-    s = s_raw[present].astype(str)
+    s = s_raw[present].astype(str).str.strip()
     return s[(s != "") & (~s.str.lower().isin(_MISSING_LABELS))]
 
 
@@ -91,12 +91,26 @@ def cluster_size_metrics(
     if sizes is None:
         return empty
 
+    def _pos_int(v: Any) -> int | None:
+        if v is None or isinstance(v, (bool, np.bool_)):
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(fv):
+            return None
+        iv = int(fv)
+        return iv if iv > 0 else None
+
+    if isinstance(sizes, (str, bytes)):
+        return empty
     if isinstance(sizes, pd.Series):
-        size_map = {str(k): int(v) for k, v in sizes.items() if int(v) > 0}
+        size_map = {str(k): iv for k, v in sizes.items() if (iv := _pos_int(v)) is not None}
     elif isinstance(sizes, Mapping):
-        size_map = {str(k): int(v) for k, v in sizes.items() if int(v) > 0}
+        size_map = {str(k): iv for k, v in sizes.items() if (iv := _pos_int(v)) is not None}
     else:
-        size_map = {str(i): int(v) for i, v in enumerate(sizes) if int(v) > 0}
+        size_map = {str(i): iv for i, v in enumerate(sizes) if (iv := _pos_int(v)) is not None}
 
     if not size_map:
         return empty
@@ -416,10 +430,18 @@ def resolve_cluster_resolution(
     if not (
         resolution is None or (isinstance(resolution, str) and str(resolution).lower() == "auto")
     ):
+        if isinstance(resolution, (bool, np.bool_)):
+            raise ValueError(f"resolution must be 'auto' or a positive float, got {resolution!r}")
         try:
             res_f = float(resolution)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"resolution must be 'auto' or a float, got {resolution!r}") from exc
+            raise ValueError(
+                f"resolution must be 'auto' or a positive float, got {resolution!r}"
+            ) from exc
+        if not np.isfinite(res_f) or res_f <= 0.0:
+            raise ValueError(
+                f"resolution must be 'auto' or a finite positive float, got {resolution!r}"
+            )
         return {
             "tier": "manual",
             "resolution": res_f,

@@ -4,7 +4,52 @@ All notable changes to this project are documented in this file.
 
 
 
-## [Unreleased]
+## [0.10.6] - 2026-12-01
+
+### Fixed
+
+- Log-based flavors (`flavor="seurat"`, `flavor="cell_ranger"`) no longer emit
+  non-integer count warnings or raise under `strict=True` when given
+  log-transformed data.
+- `n_top_genes="auto"` no longer runs `seurat_v3` or double-applies
+  `normalize_total` / `log1p` when the input is already log-transformed.
+- Repeated calls to `highly_variable_genes` on the same `AnnData` no longer
+  leak a stale `rule_branch` from `adata.uns["scfair"]["hvg"]` into the new
+  call's `mode` resolution, and an explicit `mode="balanced"` is no longer
+  overridden by auto-mode detection.
+- Structure auto-n fallback (`n_top_genes="auto"` when structure estimation
+  fails) now clamps the fallback size to `n_vars` when `n_vars < n_top_min`.
+- `estimate_n_populations` with a missing custom `neighbors_key` now warns and
+  returns `n_populations=None` even when a default `obsp["connectivities"]`
+  exists; `population_count_from_embedding` validates `depth`, `bandwidth`,
+  `k_graph`, 0D inputs, and `NaN`/`Inf`, and keeps `depth_lo <= depth <= depth_hi`.
+- Small inputs (`n_obs < 32`) in structure feature extraction now report
+  `reason="too_few_cells"` with `valley_median=NaN` instead of computing
+  clamped valley statistics and reporting `"ok"`.
+- Per-batch score merging (`_batch_merge_scores`), injected `global_score`, and
+  `select_n_top_elbow` now handle `±inf` / `NaN` safely without producing `NaN`
+  ranks.
+- `highly_variable_genes` now rejects invalid `span` / `n_bins` values and
+  `batch_key` groups with fewer than 2 cells, and no longer treats `MemoryError`
+  as a recoverable fallback error.
+- Raw-count resolution now supports column-aligned `adata.raw` gene supersets,
+  raises a clear `ValueError` when `adata.X is None`, rejects complex-valued
+  arrays as integer counts, and preserves `uns`, `obsp`, and matching `var`
+  columns in `restore_raw_counts(..., full_genes=True)`.
+- `diagnose_from_labels`, `cluster_size_metrics`, and
+  `resolve_cluster_resolution` now strip whitespace-padded missing tokens,
+  ignore non-finite sizes, and reject `bool` / non-positive / non-finite
+  resolutions.
+
+### Performance
+
+- Deduplicated kNN index construction in `population_count_from_embedding` and
+  structure feature extraction (1 `NearestNeighbors` build per seed instead of
+  4) and removed a redundant full `AnnData.copy()` in structure extraction.
+- `highly_variable_genes(..., inplace=False)` now operates on a slim copy
+  rather than copying `obsm`, `obsp`, and unrelated `layers`.
+- Avoided deep-copying `HVGOptions.global_score` via `dataclasses.asdict` and
+  optimized sparse matrix equality checks in `_count_matrices_equal`.
 
 ## [0.10.5] - 2026-11-11
 
