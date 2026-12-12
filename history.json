@@ -1,9 +1,9 @@
 {
  "package": "scfair",
  "pypi_total": 6847,
- "conda_total": 2709,
- "total": 9556,
- "updated": "2026-12-12T18:27:55+00:00",
+ "conda_total": 2716,
+ "total": 9563,
+ "updated": "2026-12-12T22:12:19+00:00",
  "pypi_daily": {
   "2026-08-02": 538,
   "2026-08-03": 70,
