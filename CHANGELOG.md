@@ -10,14 +10,19 @@ All notable changes to this project are documented in this file.
 
 - **Density valley calculation (`merge_peaks`)**: record only the first-meeting
   saddle point per pair of surviving density peaks instead of repeating every
-  boundary cell, and record disconnected surviving components as depth `1.0`.
-  Well-separated clusters no longer appear to have shallow valleys or fall into
-  `long_shallow_few_cores`.
+  boundary cell, record disconnected surviving components as depth `1.0`, and
+  filter out micro-noise ripples (`< 0.15`) while keeping substantive shallow
+  sub-valleys (`>= 0.15`). Well-separated clusters and homogeneous single
+  blobs no longer fall into `long_shallow_few_cores`, and `frac_shallow`
+  remains informative when `n_populations >= 2`.
 - **Batch-aware structure estimation (`n_top_genes="auto"` + `batch_key`)**:
   `estimate_structure_features` and `estimate_n_top_structure` now estimate
   density structure per batch and take the median across batches instead of
   counting `cell_type × batch` cores; tiny batches fall back to pooled
-  estimation with a `UserWarning`.
+  estimation with a `UserWarning`, and batches with strongly divergent
+  per-batch core counts or low HVG overlap (`Jaccard < 0.25`) emit a
+  `UserWarning` about possible underestimation across distinct tissues or
+  conditions.
 - **Batch-aware `append` and `auto` ranking**: with `batch_key`, global batch
   HVG ranking now runs at the final target size (`k + m` for `append`, final
   `k` for `auto`) so `append` matches `top-(k+m)` exactly across all flavors
@@ -31,11 +36,13 @@ All notable changes to this project are documented in this file.
     non-monotonic jumps (e.g. 3→1000 vs 4→600, 10→2000 vs 11→1650) and ensuring
     the `long_shallow_few_cores` half-gene-pool cap holds on small gene sets
     (e.g. 1000 genes → 500).
-  - Removed the artificial `fine_nd_hi=20` cliff on `v7_fine_atlas_band` so
-    large fine atlases scale smoothly with `100 × n_density_pops` above 20
-    cores instead of dropping from 2000 to 1000.
+  - Removed the artificial `fine_nd_hi=20` cliff on `v7_fine_atlas_band`,
+    enabled it for `nd >= 20` on datasets with `n_obs >= 2000`, and lowered
+    the `short_hard_vm0.80` minimum core count to `nd >= 2`, keeping `k`
+    monotonically non-decreasing across `nd` for well-separated datasets.
 - **`mode` floors**: `resolve_hvg_mode`'s `n_top_floor` is now enforced
-  (`compact`: no floor, explicit `balanced`: 1500, `fine`: 2000).
+  (`compact`: no floor, explicit `balanced`: 1500, `fine`: 2000; auto-resolved
+  `balanced` leaves `n_top_floor=None`).
 - **Mean/dispersion cutoffs**: emit a `UserWarning` when non-default
   `min_mean`, `max_mean`, `min_disp`, or `max_disp` values are passed, since
   scanpy ignores them whenever `n_top_genes` is set.

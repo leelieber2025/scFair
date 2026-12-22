@@ -43,7 +43,10 @@ fill the top of the list. Markers for smaller types often sit just
 below a fixed cut.
 
 `balance_method="append"` keeps the global top-`k` and adds ranks
-`k+1 … k+m` from the **same** list. Nothing is pushed out of the base.
+`k+1 … k+m` from the **same** list. Without `batch_key`, the ranking is
+independent of `k` so nothing is pushed out of the base. With `batch_key`,
+scanpy's per-batch merge depends on `n_top_genes`, so scFair runs the batch
+merge at `k+m` to guarantee the selected set still equals `top-(k+m)`.
 With no gene filters or forced markers, and with enough genes available, the
 selected set equals `top-(k+m)`: the same genes as `balance_method="none"`
 with `n_top_genes=k+m`.
@@ -86,9 +89,10 @@ For scanpy's per-batch HVG merge on that ranking, pass
 ## `mode`
 
 `mode` (`auto`, `compact`, `balanced`, `fine`) steers auto-`k` floors
-and the default append budget. A fixed integer `n_top_genes` ignores
-`mode` for the gene list (you get a warning). It matters when size is
-left to auto.
+(`compact`: no floor; explicit `balanced`: 1500; `fine`: 2000; `auto`
+applies a floor only when `fine` is detected) and the default append budget.
+A fixed integer `n_top_genes` ignores `mode` for the gene list (you get a
+warning). It matters when size is left to auto.
 
 ## Markers
 

@@ -24,7 +24,8 @@ h.get("diagnosis")
 ```
 
 If the call fails after partial writes, HVG columns are rolled back when
-possible and `uns["scfair"]["hvg_failed"]` records the error.
+possible and `uns["scfair"]["hvg_failed"]` records the error (cleared on
+a subsequent successful call).
 
 ## Counts layer
 
