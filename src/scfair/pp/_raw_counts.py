@@ -451,18 +451,10 @@ def _restore_raw_counts(
             return None if inplace else target
 
     if layer in adata.layers and getattr(adata.layers[layer], "shape", (0, 0))[1] == adata.n_vars:
+        # AnnData keeps layers column-aligned with adata.var_names across
+        # gene slicing and reordering; uns["scfair"]["raw_gene_list"] is not
+        # sliced by AnnData, so its order may lag behind after reordering.
         raw = adata.layers[layer].copy()
-        uns_meta = adata.uns.get(UNS_KEY)
-        raw_gene_list = uns_meta.get("raw_gene_list") if isinstance(uns_meta, dict) else None
-        if (
-            raw_gene_list is not None
-            and len(raw_gene_list) == adata.n_vars
-            and not np.array_equal(np.asarray(raw_gene_list), adata.var_names.to_numpy())
-        ):
-            raise ValueError(
-                f"Stored counts in layers['{layer}'] match n_vars but raw_gene_list "
-                "order differs from current adata.var_names."
-            )
     else:
         aligned = resolve_aligned_raw_counts(adata, layer=layer, require_integer=True)
         if aligned is None:

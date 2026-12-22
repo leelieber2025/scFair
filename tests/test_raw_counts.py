@@ -46,16 +46,18 @@ def test_restore_realigns_permuted_gene_order(adata_counts):
     assert np.allclose(np.asarray(restored.X, dtype=float), X_raw[:, perm])
 
 
-def test_restore_legacy_path_rejects_permuted_order(adata_counts):
+def test_restore_layer_path_preserves_permuted_order(adata_counts):
+    """AnnData layers stay aligned across gene reordering even when prefer_snapshot=False."""
     ad = adata_counts.copy()
+    X_raw = np.asarray(ad.X, dtype=float).copy()
     _store_raw_counts(ad, layer="counts")
     perm = list(range(ad.n_vars))
     perm.reverse()
     ad_perm = ad[:, perm].copy()
     sc.pp.normalize_total(ad_perm, target_sum=1e4)
 
-    with pytest.raises(ValueError, match="raw_gene_list order differs"):
-        _restore_raw_counts(ad_perm, layer="counts", inplace=False, prefer_snapshot=False)
+    restored = _restore_raw_counts(ad_perm, layer="counts", inplace=False, prefer_snapshot=False)
+    assert np.allclose(np.asarray(restored.X, dtype=float), X_raw[:, perm])
 
 
 def test_full_genes_after_subset(adata_counts):

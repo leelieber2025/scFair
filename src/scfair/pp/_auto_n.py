@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import warnings
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -184,7 +185,7 @@ def explain_structure_rule(
     atlas_k_floor: int = 2000,
     density_surplus_ratio: float = 1.0,
     fine_nd_lo: int = 12,
-    fine_nd_hi: int = 20,
+    fine_nd_hi: int | None = None,
     fine_vm_lo: float = 0.78,
     fine_ratio_hi: float = 1.12,
     density_confidence: str | None = None,
@@ -193,6 +194,7 @@ def explain_structure_rule(
     short_block_nd_max: int = SHORT_BLOCK_ND_MAX,
     short_floor_k: int = SHORT_FLOOR_K,
     hvg_mode: str | None = None,
+    n_top_floor: int | None = None,
     n_types: int | None = None,
 ) -> dict[str, Any]:
     """Explain structure auto_n: same inputs as the selector, plus branch labels.
@@ -239,7 +241,14 @@ def explain_structure_rule(
     sens = int(density_depth_sensitivity) if density_depth_sensitivity is not None else None
     floor_k = int(short_floor_k)
     mode_l = str(hvg_mode or "").lower().strip()
-    fine_mode = mode_l == "fine"
+    if n_top_floor is not None:
+        mode_floor_k: int | None = int(n_top_floor)
+    elif mode_l == "fine":
+        mode_floor_k = 2000
+    elif mode_l == "balanced":
+        mode_floor_k = 1500
+    else:
+        mode_floor_k = None
     n_types_i = int(n_types) if n_types is not None else None
 
     def _short_block_reasons(*, for_high_nd_short: bool = False) -> list[str]:
@@ -308,11 +317,22 @@ def explain_structure_rule(
         d.update(extra)
         return d
 
-    def _emit(k: int, branch: str, **extra: Any) -> dict[str, Any]:
+    def _emit(
+        k: int,
+        branch: str,
+        *,
+        apply_buffer: bool = True,
+        max_k_cap: int | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
         """Clip k → soft rung buffer; false-SHORT / residual / low-conf floors.
 
-        Soft ladder (500→1000, 1000→1500, 1500→2000) is the default hedge, but:
+        Soft ladder (500→1000, 1000→1500, 1500→2000) is the default hedge for
+        discrete rule rungs, but:
 
+        * Continuous rules (``nd_budget``, ``long_shallow_few_cores``) pass
+          ``apply_buffer=False`` so k stays monotonic in ``nd`` and respects
+          relative gene-pool caps on small panels.
         * **True SHORT** (``short_hard`` + high ``nd`` + ``n_types≥5``): skip
           buffer so multi-core SHORT keeps k=500.
         * **False SHORT** (``short_hard`` + large n + low conf + low ``nd``):
@@ -324,26 +344,34 @@ def explain_structure_rule(
           no_buffer.
         """
         base_branch = str(branch)
-        k_rule = _clip_k(int(k), k_min, k_max, n_genes)
+        k_max_use = min(int(k_max), int(max_k_cap)) if max_k_cap is not None else int(k_max)
+        k_rule = _clip_k(int(k), k_min, k_max_use, n_genes)
         skip_buffer = _is_true_short_no_buffer(base_branch)
         if skip_buffer:
             k_clip = int(k_rule)
             buf_raw = None
             branch_out = f"{base_branch}+no_buffer:nd{int(nd)}_ntypes{int(n_types_i)}"
+        elif not apply_buffer:
+            k_clip = int(k_rule)
+            buf_raw = None
+            branch_out = base_branch
         else:
             k_buf, buf_raw = apply_structure_k_buffer(k_rule)
-            k_clip = _clip_k(int(k_buf), k_min, k_max, n_genes)
+            k_clip = _clip_k(int(k_buf), k_min, k_max_use, n_genes)
             branch_out = base_branch
             if buf_raw is not None and k_clip != buf_raw:
                 branch_out = f"{base_branch}+k_buffer:{buf_raw}→{k_clip}"
-        # Fine mode: do not ship a list below the classical 2000 floor.
-        if fine_mode and k_clip < 2000:
+        # Mode floor (fine → 2000, explicit balanced → 1500, compact → None).
+        if mode_floor_k is not None and k_clip < mode_floor_k:
             k_pre = int(k_clip)
-            k_clip = _clip_k(2000, k_min, k_max, n_genes)
-            branch_out = f"{branch_out}+fine_mode_floor:{k_pre}→{k_clip}"
+            k_target = _clip_k(mode_floor_k, k_min, k_max_use, n_genes)
+            if k_target > k_clip:
+                k_clip = k_target
+                tag = mode_l if mode_l in ("fine", "balanced") else "mode"
+                branch_out = f"{branch_out}+{tag}_mode_floor:{k_pre}→{k_clip}"
         # False SHORT: after soft buffer, floor under-counted density on large n.
         if base_branch.startswith("short_hard") and _is_false_short_geometry() and k_clip < floor_k:
-            k_floor = _clip_k(floor_k, k_min, k_max, n_genes)
+            k_floor = _clip_k(floor_k, k_min, k_max_use, n_genes)
             why = "false_short_nd_low"
             return _out(
                 k_floor,
@@ -357,11 +385,11 @@ def explain_structure_rule(
             )
         # Residual hard-SHORT after soft buffer (ladder miss / buffer off).
         # High-nd multi-core SHORT: conf/sens alone must not floor to 2000.
-        if k_clip <= 500:
+        if k_clip <= 500 and max_k_cap is None:
             high_nd = bool(np.isfinite(nd) and nd >= float(TRUE_SHORT_ND_MIN))
             reasons = _short_block_reasons(for_high_nd_short=high_nd)
             if reasons and k_clip < floor_k:
-                k_floor = _clip_k(floor_k, k_min, k_max, n_genes)
+                k_floor = _clip_k(floor_k, k_min, k_max_use, n_genes)
                 why = "+".join(reasons)
                 return _out(
                     k_floor,
@@ -373,10 +401,15 @@ def explain_structure_rule(
                     no_buffer=bool(skip_buffer),
                     **extra,
                 )
-        # Low conf → classical 2000 (except true SHORT no_buffer at k≤500).
-        if conf == "low" and k_clip < floor_k and not (bool(skip_buffer) and k_clip <= 500):
+        # Low conf → classical 2000 (except true SHORT no_buffer at k≤500 or capped LONG).
+        if (
+            conf == "low"
+            and k_clip < floor_k
+            and max_k_cap is None
+            and not (bool(skip_buffer) and k_clip <= 500)
+        ):
             k_pre = int(k_clip)
-            k_floor = _clip_k(floor_k, k_min, k_max, n_genes)
+            k_floor = _clip_k(floor_k, k_min, k_max_use, n_genes)
             return _out(
                 k_floor,
                 f"{branch_out}+low_conf_floor:{k_pre}→{k_floor}",
@@ -410,7 +443,7 @@ def explain_structure_rule(
             k = int(round(lo + t * (hi - lo)))
         else:
             k = int(round(0.5 * (lo + hi)))
-        return _emit(k, "long_shallow_few_cores")
+        return _emit(k, "long_shallow_few_cores", apply_buffer=False, max_k_cap=hi)
 
     # --- atlas / fine-structure guards (skip SHORT-hard) ---
     v5_guard = (
@@ -431,7 +464,11 @@ def explain_structure_rule(
     )
     v7_checks = {
         "n_obs_ok": n_cells is not None and n_cells >= int(atlas_n_obs),
-        "nd_in_band": np.isfinite(nd) and float(fine_nd_lo) <= nd <= float(fine_nd_hi),
+        "nd_in_band": (
+            np.isfinite(nd)
+            and nd >= float(fine_nd_lo)
+            and (fine_nd_hi is None or nd <= float(fine_nd_hi))
+        ),
         "vm_ok": np.isfinite(vm) and vm >= float(fine_vm_lo),
         "ratio_ok": np.isfinite(ratio) and ratio <= float(fine_ratio_hi),
     }
@@ -486,7 +523,12 @@ def explain_structure_rule(
     # to the classical default. Budget ≈ nd × genes_per_core, clipped.
     if np.isfinite(nd) and float(nd) >= 1.0:
         k_nd = int(round(float(nd) * float(ND_GENES_PER_CORE)))
-        return _emit(k_nd, f"nd_budget:nd{int(round(float(nd)))}", v7_band_miss=v7_miss)
+        return _emit(
+            k_nd,
+            f"nd_budget:nd{int(round(float(nd)))}",
+            apply_buffer=False,
+            v7_band_miss=v7_miss,
+        )
     return _emit(2000, "default_2000", v7_band_miss=v7_miss)
 
 
@@ -510,7 +552,7 @@ def select_n_top_from_structure(
     density_surplus_ratio: float = 1.0,
     # v7 fine-atlas band parameters
     fine_nd_lo: int = 12,
-    fine_nd_hi: int = 20,
+    fine_nd_hi: int | None = None,
     fine_vm_lo: float = 0.78,
     fine_ratio_hi: float = 1.12,
     density_confidence: str | None = None,
@@ -519,6 +561,7 @@ def select_n_top_from_structure(
     short_block_nd_max: int = SHORT_BLOCK_ND_MAX,
     short_floor_k: int = SHORT_FLOOR_K,
     hvg_mode: str | None = None,
+    n_top_floor: int | None = None,
     n_types: int | None = None,
 ) -> int:
     """Structure-aware ``n_top`` (density valleys + pop count).
@@ -594,6 +637,7 @@ def select_n_top_from_structure(
             short_block_nd_max=short_block_nd_max,
             short_floor_k=short_floor_k,
             hvg_mode=hvg_mode,
+            n_top_floor=n_top_floor,
             n_types=n_types,
         )["n_top"]
     )
@@ -605,6 +649,7 @@ def _prepare_structure_embedding(
     counts_layer: str = "counts",
     random_state: int = 0,
     n_hvg: int = 2000,
+    batch_key: str | None = None,
 ) -> tuple[Any | None, dict[str, Any]]:
     """HVG@``n_hvg`` + full-library normalization + log1p + PCA + neighbors.
 
@@ -618,15 +663,18 @@ def _prepare_structure_embedding(
     # Slim object: counts matrix + names only (avoid full layers/obsm peak).
     if counts_layer in getattr(adata, "layers", {}):
         Xc = adata.layers[counts_layer]
-        layer_use = str(counts_layer)
     else:
         Xc = adata.X
-        layer_use = "counts"
     Xc = Xc.copy() if hasattr(Xc, "copy") else Xc
     ad0 = ad.AnnData(X=Xc)
     ad0.obs_names = np.asarray(adata.obs_names).astype(str)
     ad0.var_names = np.asarray(adata.var_names).astype(str)
-    ad0.layers[layer_use] = ad0.X
+    use_batch_key: str | None = None
+    if batch_key is not None and batch_key in getattr(adata, "obs", {}):
+        b_col = adata.obs[batch_key]
+        if b_col.nunique(dropna=True) >= 2 and int(b_col.value_counts(dropna=True).min()) >= 2:
+            ad0.obs[batch_key] = b_col.to_numpy()
+            use_batch_key = batch_key
 
     from scfair._utils import _is_integer_counts_like
     from scfair.pp._highly_variable_genes import _loess_unsafe
@@ -635,13 +683,14 @@ def _prepare_structure_embedding(
     n_hvg_use = min(int(n_hvg), ad0.n_vars)
     if is_int:
         if _loess_unsafe(ad0.n_obs, ad0.n_vars) is None:
-            sc.pp.highly_variable_genes(
-                ad0,
-                n_top_genes=n_hvg_use,
-                flavor="seurat_v3",
-                layer=layer_use,
-                subset=False,
-            )
+            hvg_kw: dict[str, Any] = {
+                "n_top_genes": n_hvg_use,
+                "flavor": "seurat_v3",
+                "subset": False,
+            }
+            if use_batch_key is not None:
+                hvg_kw["batch_key"] = use_batch_key
+            sc.pp.highly_variable_genes(ad0, **hvg_kw)
         if "highly_variable" not in ad0.var.columns:
             mask = np.ones(ad0.n_vars, dtype=bool)
         else:
@@ -649,21 +698,20 @@ def _prepare_structure_embedding(
             if not mask.any():
                 mask = np.ones(ad0.n_vars, dtype=bool)
         # Use full-library size factors independent of the selected HVG budget.
-        # Drop the private counts layer before copying the normalized subset.
-        del ad0.layers[layer_use]
         sc.pp.normalize_total(ad0, target_sum=1e4)
         e = ad0[:, mask].copy()
         sc.pp.log1p(e)
     else:
         # Already log-normalized / non-integer: do not run seurat_v3 or
         # double-normalize/double-log1p.
-        del ad0.layers[layer_use]
-        sc.pp.highly_variable_genes(
-            ad0,
-            n_top_genes=n_hvg_use,
-            flavor="seurat",
-            subset=False,
-        )
+        hvg_kw = {
+            "n_top_genes": n_hvg_use,
+            "flavor": "seurat",
+            "subset": False,
+        }
+        if use_batch_key is not None:
+            hvg_kw["batch_key"] = use_batch_key
+        sc.pp.highly_variable_genes(ad0, **hvg_kw)
         if "highly_variable" not in ad0.var.columns:
             mask = np.ones(ad0.n_vars, dtype=bool)
         else:
@@ -830,12 +878,12 @@ def _structure_features_from_embedding(
     sc.tl.leiden(
         e,
         resolution=float(intermediate_resolution),
-        key_added="L",
         flavor="igraph",
         n_iterations=2,
+        directed=False,
         random_state=random_state,
     )
-    labels = e.obs["L"].astype(str)
+    labels = e.obs["leiden"].astype(str)
     sizes = labels.value_counts()
     active = [c for c in sizes.index if sizes[c] >= int(min_cluster_size)]
     X_pca = np.asarray(e.obsm["X_pca"])
@@ -937,12 +985,18 @@ def estimate_structure_features(
     n_hvg: int = 2000,
     min_cluster_size: int = 30,
     stability_n_boot: int = STRUCTURE_STABILITY_N_BOOT,
+    batch_key: str | None = None,
 ) -> dict[str, Any]:
     """Label-free structure features for :func:`select_n_top_from_structure`.
 
     Builds an HVG@``n_hvg`` intermediate graph, Leiden clusters, bootstrap
     pair stability, and 3D density valley statistics (the same family used
     by ``resolution="auto"``).
+
+    When ``batch_key`` is given, estimates structure per batch (up to the 8
+    largest batches with enough cells) and takes the median across batches so
+    density cores reflect cell types rather than ``cell_type × batch``. Falls
+    back to pooled estimation with a ``UserWarning`` if batches are too small.
 
     For multi-seed estimation prefer :func:`estimate_n_top_structure`.
 
@@ -953,15 +1007,65 @@ def estimate_structure_features(
     ``n_obs``, ``n_density_pops``, ``valley_median``, ``frac_shallow``,
     ``mean_stability``, ``min_stability``, ``n_leiden``.
     """
+    if batch_key is not None and batch_key in getattr(adata, "obs", {}):
+        from scfair.pp._granularity import MIN_BANDWIDTH
+
+        min_batch_cells = int(MIN_BANDWIDTH) + 2
+        b_series = adata.obs[batch_key]
+        vc = b_series.value_counts(dropna=True)
+        eligible = [b for b, cnt in vc.items() if int(cnt) >= min_batch_cells]
+        if len(eligible) >= 2:
+            max_batches = 8
+            chosen = eligible[:max_batches]
+            batch_feats: list[dict[str, Any]] = []
+            for b in chosen:
+                mask = (b_series == b).to_numpy()
+                sub = adata[mask]
+                e_b, fail_b = _prepare_structure_embedding(
+                    sub,
+                    counts_layer=counts_layer,
+                    random_state=random_state,
+                    n_hvg=n_hvg,
+                )
+                if e_b is None:
+                    continue
+                f_b = _structure_features_from_embedding(
+                    e_b,
+                    n_obs=int(sub.n_obs),
+                    random_state=random_state,
+                    intermediate_resolution=intermediate_resolution,
+                    min_cluster_size=min_cluster_size,
+                    stability_n_boot=stability_n_boot,
+                )
+                if f_b.get("n_density_pops") is not None:
+                    batch_feats.append(f_b)
+            if batch_feats:
+                agg = _aggregate_structure_features(batch_feats)
+                agg["n_obs"] = int(adata.n_obs)
+                agg["batch_key"] = str(batch_key)
+                agg["batch_structure_mode"] = "per_batch_median"
+                agg["n_batches_estimated"] = len(batch_feats)
+                agg["n_batches_total"] = int(len(vc))
+                return agg
+        warnings.warn(
+            f"batch_key={batch_key!r} batches are too small for per-batch structure "
+            f"estimation (need >= {min_batch_cells} cells in at least 2 batches); "
+            "falling back to pooled structure estimation, which may count "
+            "cell_type x batch cores. Pass a fixed n_top_genes if batch effects are strong.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     e, fail = _prepare_structure_embedding(
         adata,
         counts_layer=counts_layer,
         random_state=random_state,
         n_hvg=n_hvg,
+        batch_key=batch_key,
     )
     if e is None:
         return fail
-    return _structure_features_from_embedding(
+    out = _structure_features_from_embedding(
         e,
         n_obs=int(adata.n_obs),
         random_state=random_state,
@@ -969,6 +1073,10 @@ def estimate_structure_features(
         min_cluster_size=min_cluster_size,
         stability_n_boot=stability_n_boot,
     )
+    if batch_key is not None:
+        out["batch_key"] = str(batch_key)
+        out["batch_structure_mode"] = "pooled_fallback"
+    return out
 
 
 def _aggregate_structure_features(feats: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -1185,6 +1293,7 @@ def estimate_n_top_structure(
     hvg_mode: str | None = None,
     n_types: int | None = None,
     label_key: str | None = None,
+    batch_key: str | None = None,
     **feature_kwargs: Any,
 ) -> tuple[int, dict[str, Any]]:
     """End-to-end structure-aware ``n_top``: features → rule v7 (default).
@@ -1232,26 +1341,29 @@ def estimate_n_top_structure(
     if label_key is None and "label_key" in feature_kwargs:
         label_key = feature_kwargs.pop("label_key")
     if n_types is None and label_key and adata is not None:
-        if label_key in getattr(adata, "obs", {}):
-            from scfair.pp._diagnosis import count_label_types
+        if label_key not in getattr(adata, "obs", {}):
+            raise ValueError(f"label_key={label_key!r} not in adata.obs")
+        from scfair.pp._diagnosis import count_label_types
 
-            n_types = count_label_types(adata.obs[label_key])
+        n_types = count_label_types(adata.obs[label_key])
     if feature_kwargs:
         logger.debug("estimate_n_top_structure ignoring kwargs %s", feature_kwargs)
 
-    # Pre-resolve fine mode from known n_types before the per-seed loop so
-    # per_seed_k and k_from_agg evaluate under the same hvg_mode.
-    if (hvg_mode is None or str(hvg_mode).lower() == "auto") and n_types is not None:
-        from scfair.pp._diagnosis import resolve_hvg_mode
+    from scfair.pp._diagnosis import resolve_hvg_mode
 
-        _pre_mode = resolve_hvg_mode(
-            mode="auto",
-            n_obs=int(getattr(adata, "n_obs", 0) or 0) or None,
-            n_types=n_types,
-            label_key=label_key,
-        )["mode"]
-        if _pre_mode == "fine":
-            hvg_mode = "fine"
+    mode_requested = "auto" if hvg_mode is None else str(hvg_mode).lower().strip()
+    n_top_floor_use: int | None = None
+    # Pre-resolve mode & floor from explicit mode or known n_types before the
+    # per-seed loop so per_seed_k and k_from_agg evaluate under the same mode.
+    _pre_info = resolve_hvg_mode(
+        mode=mode_requested,
+        n_obs=int(getattr(adata, "n_obs", 0) or 0) or None,
+        n_types=n_types,
+        label_key=label_key,
+    )
+    if mode_requested != "auto" or _pre_info["mode"] == "fine":
+        hvg_mode = str(_pre_info["mode"])
+        n_top_floor_use = _pre_info.get("n_top_floor")
 
     # Each seed rebuilds its own HVG@2000 + PCA + neighbors graph.
     # (The shared-graph variant is available via _prepare_structure_embedding
@@ -1275,6 +1387,7 @@ def estimate_n_top_structure(
             n_hvg=n_hvg,
             min_cluster_size=min_cluster_size,
             stability_n_boot=stability_n_boot,
+            batch_key=batch_key,
         )
         if n_seeds > 1:
             _progress(
@@ -1298,23 +1411,34 @@ def estimate_n_top_structure(
             density_confidence=feat_i.get("density_confidence"),
             density_depth_sensitivity=feat_i.get("density_depth_sensitivity"),
             hvg_mode=hvg_mode,
+            n_top_floor=n_top_floor_use,
             n_types=n_types,
         )
         per_seed_feats.append(feat_i)
         per_seed_k.append(int(k_i))
 
     feat = _aggregate_structure_features(per_seed_feats)
+    if batch_key is not None:
+        feat["batch_key"] = str(batch_key)
+        for f0 in per_seed_feats:
+            if "batch_structure_mode" in f0:
+                feat["batch_structure_mode"] = f0["batch_structure_mode"]
+                if "n_batches_estimated" in f0:
+                    feat["n_batches_estimated"] = f0["n_batches_estimated"]
+                if "n_batches_total" in f0:
+                    feat["n_batches_total"] = f0["n_batches_total"]
+                break
     # Refine mode with structure features when still auto/unknown
     if hvg_mode is None or str(hvg_mode).lower() == "auto":
-        from scfair.pp._diagnosis import resolve_hvg_mode
-
-        hvg_mode = resolve_hvg_mode(
+        _mode_res = resolve_hvg_mode(
             mode="auto",
             n_obs=feat.get("n_obs"),
             n_density_pops=feat.get("n_density_pops"),
             n_types=n_types,
             label_key=label_key,
-        )["mode"]
+        )
+        hvg_mode = str(_mode_res["mode"])
+        n_top_floor_use = _mode_res.get("n_top_floor")
     k_vote = _vote_structure_k(per_seed_k)
     rule_kw = dict(
         valley_median=feat.get("valley_median", float("nan")),
@@ -1331,6 +1455,7 @@ def estimate_n_top_structure(
         density_confidence=feat.get("density_confidence"),
         density_depth_sensitivity=feat.get("density_depth_sensitivity"),
         hvg_mode=hvg_mode,
+        n_top_floor=n_top_floor_use,
         n_types=n_types,
     )
     rule_explain = explain_structure_rule(**rule_kw)
@@ -1353,11 +1478,13 @@ def estimate_n_top_structure(
         k_max=k_max,
         n_genes=n_genes_eff,
     )
-    k_fine = _clip_k(2000, k_min, k_max, n_genes_eff)
-    if str(hvg_mode).lower() == "fine" and int(k) < k_fine:
-        # _clip_k already respects k_max / n_genes (do not bypass user ceiling).
-        k = k_fine
-        k_source = f"{k_source}+fine_mode_floor:{int(k)}"
+    if n_top_floor_use is not None:
+        k_floor_mode = _clip_k(int(n_top_floor_use), k_min, k_max, n_genes_eff)
+        if int(k) < k_floor_mode:
+            # _clip_k already respects k_max / n_genes (do not bypass user ceiling).
+            k = k_floor_mode
+            tag = str(hvg_mode).lower() if str(hvg_mode).lower() in ("fine", "balanced") else "mode"
+            k_source = f"{k_source}+{tag}_mode_floor:{int(k)}"
     k_source = _annotate_k_bound_clamp(
         int(k),
         str(k_source),

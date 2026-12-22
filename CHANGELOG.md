@@ -4,6 +4,57 @@ All notable changes to this project are documented in this file.
 
 
 
+## [0.10.7] - 2026-12-21
+
+### Fixed
+
+- **Density valley calculation (`merge_peaks`)**: record only the first-meeting
+  saddle point per pair of surviving density peaks instead of repeating every
+  boundary cell, and record disconnected surviving components as depth `1.0`.
+  Well-separated clusters no longer appear to have shallow valleys or fall into
+  `long_shallow_few_cores`.
+- **Batch-aware structure estimation (`n_top_genes="auto"` + `batch_key`)**:
+  `estimate_structure_features` and `estimate_n_top_structure` now estimate
+  density structure per batch and take the median across batches instead of
+  counting `cell_type × batch` cores; tiny batches fall back to pooled
+  estimation with a `UserWarning`.
+- **Batch-aware `append` and `auto` ranking**: with `batch_key`, global batch
+  HVG ranking now runs at the final target size (`k + m` for `append`, final
+  `k` for `auto`) so `append` matches `top-(k+m)` exactly across all flavors
+  and `auto` matches a manual call at the same `k`.
+- **`pearson_residuals` + `batch_key` ranking**: sort by
+  `highly_variable_nbatches` descending then `highly_variable_rank` ascending,
+  matching scanpy's selection exactly.
+- **Structure auto-n monotonicity and caps**:
+  - `nd_budget` and `long_shallow_few_cores` no longer pass through the
+    discrete `K_BUFFER_LADDER` (`500→1000`, `1000→1500`, `1500→2000`), fixing
+    non-monotonic jumps (e.g. 3→1000 vs 4→600, 10→2000 vs 11→1650) and ensuring
+    the `long_shallow_few_cores` half-gene-pool cap holds on small gene sets
+    (e.g. 1000 genes → 500).
+  - Removed the artificial `fine_nd_hi=20` cliff on `v7_fine_atlas_band` so
+    large fine atlases scale smoothly with `100 × n_density_pops` above 20
+    cores instead of dropping from 2000 to 1000.
+- **`mode` floors**: `resolve_hvg_mode`'s `n_top_floor` is now enforced
+  (`compact`: no floor, explicit `balanced`: 1500, `fine`: 2000).
+- **Mean/dispersion cutoffs**: emit a `UserWarning` when non-default
+  `min_mean`, `max_mean`, `min_disp`, or `max_disp` values are passed, since
+  scanpy ignores them whenever `n_top_genes` is set.
+- **`inplace=False` parity**: `_slim_copy_for_non_inplace` now retains
+  `adata.raw` when `layers["counts"]` is non-integer, matching `inplace=True`.
+- **Failure flag cleanup**: successful `highly_variable_genes` calls now clear
+  any stale `adata.uns["scfair"]["hvg_failed"]` entry.
+- **Ribosomal gene filter**: extended `_RIBO_RE` to match structural paralogs
+  such as `RPS4Y1`, `RPL36AL`, `RPL7L1`, `RPL26L1`, `RPL22L1`, and `Rps3a1`
+  while continuing to exclude non-structural kinases (`RPS6KA1`, etc.).
+- **Gene-reordered `restore_raw_counts(..., prefer_snapshot=False)`**: no
+  longer falsely errors when `adata.layers["counts"]` was reordered along with
+  `adata` (AnnData keeps layers column-aligned).
+- **Input validation**: misspelled `label_key` now raises `ValueError`
+  (matching `batch_key`), and `estimate_n_populations(embedding=...)` validates
+  that `embedding.shape[0] == adata.n_obs`.
+- **Scanpy 1.13 compatibility**: default calls no longer pass deprecated
+  `layer`, `inplace`, `key_added`, or `neighbors_key=None` kwargs to scanpy.
+
 ## [0.10.6] - 2026-12-01
 
 ### Fixed

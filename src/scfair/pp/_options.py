@@ -75,7 +75,10 @@ class HVGOptions:
 
     global_score: pd.Series | None = None
 
-    # scanpy HVG knobs (global ranking only)
+    # scanpy HVG knobs (global ranking only).
+    # Note: min_mean/max_mean/min_disp/max_disp are ignored by scanpy whenever
+    # n_top_genes is set (which scFair always passes); non-default values emit
+    # a UserWarning.
     span: float = 0.3
     n_bins: int = 20
     min_mean: float = 0.0125

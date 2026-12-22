@@ -955,7 +955,7 @@ def test_explain_structure_rule_lung_short():
     assert "k_buffer" in ex["rule_branch"]
     assert ex["k_buffer_raw"] == 500
     assert ex["v7_band_eligible"] is False
-    assert "nd_in_band" in (ex.get("v7_band_miss") or [])
+    assert "ratio_ok" in (ex.get("v7_band_miss") or [])
 
 
 def test_explain_structure_rule_adt_mid():

@@ -353,7 +353,10 @@ def resolve_hvg_mode(
     def _as_balanced() -> dict[str, Any]:
         return {
             "mode": "balanced",
-            "n_top_floor": 2000,
+            # Explicit mode="balanced" enforces a 1500 floor (between compact=None
+            # and fine=2000). Auto-resolved balanced leaves n_top_floor=None so
+            # data-driven nd_budget picks are not overridden.
+            "n_top_floor": 1500 if m == "balanced" else None,
             "append_budget": 200,
             "allow_short_soft_buffer": True,
             "cluster_resolution": float(_RES_COARSE),

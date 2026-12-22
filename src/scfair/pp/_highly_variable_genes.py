@@ -67,7 +67,7 @@ _RECOVERABLE_ERRORS: tuple[type[BaseException], ...] = (
 _MITO_HUMAN_RE = re.compile(r"^(MT-|MT\.)")
 _MITO_MOUSE_RE = re.compile(r"^(mt-|mt\.)")
 _RIBO_RE = re.compile(
-    r"^RPLP?\d+[A-Z]?$|^RPS(?:A|\d+[A-Z]?)$",
+    r"^(?:RPLP?\d+(?:AL|L\d+|A\d+|[A-Z])?|RPS(?:A|\d+(?:Y\d+|L\d+|A\d+|[A-Z])?))$",
     re.IGNORECASE,
 )
 _RIBO_MOUSE_SIGNAL_RE = re.compile(r"^Rp[ls]")
@@ -219,6 +219,18 @@ def highly_variable_genes(
     max_mean = float(opt.max_mean)
     min_disp = float(opt.min_disp)
     max_disp = float(opt.max_disp)
+    if global_score is None and (
+        min_mean != 0.0125
+        or max_mean != 3.0
+        or min_disp != 0.5
+        or max_disp != float("inf")
+    ):
+        warnings.warn(
+            "min_mean, max_mean, min_disp, and max_disp have no effect in scFair "
+            "because scanpy ignores mean/dispersion cutoffs whenever n_top_genes is set.",
+            UserWarning,
+            stacklevel=2,
+        )
     batch_key = opt.batch_key
     filter_mito = bool(opt.filter_mito)
     filter_ribo = bool(opt.filter_ribo)
@@ -259,7 +271,9 @@ def highly_variable_genes(
 
     mode_arg = "auto" if mode is None else mode
     n_types_pre: int | None = None
-    if label_key and label_key in getattr(adata, "obs", {}):
+    if label_key is not None:
+        if label_key not in getattr(adata, "obs", {}):
+            raise ValueError(f"label_key={label_key!r} not in adata.obs")
         from ._diagnosis import count_label_types
 
         n_types_pre = count_label_types(adata.obs[label_key])
@@ -453,7 +467,16 @@ def highly_variable_genes(
             "flavor_used": str(flavor),
             "fallback_reason": None,
         }
-        if global_score is None:
+        # When batch_key is set and n_top_genes="auto", defer the scanpy batch
+        # HVG pass until final k (and append_budget) are known, because scanpy's
+        # per-batch merge ranking depends on the passed n_top_genes.
+        defer_global_hvg = bool(global_score is None and batch_key is not None and n_top_is_auto)
+        if global_score is None and not defer_global_hvg:
+            _hvg_n_top_call = (
+                min(int(n_top_request) + int(append_budget), adata.n_vars)
+                if (batch_key is not None and method == "append" and not n_top_is_auto)
+                else n_top_request
+            )
             _progress(
                 show,
                 "global HVG pass (flavor=%s) over %d genes x %d cells...",
@@ -463,12 +486,12 @@ def highly_variable_genes(
             )
             hvg_run_meta = _run_hvg(
                 adata,
-                n_top_genes=n_top_request,
+                n_top_genes=_hvg_n_top_call,
                 batch_key=batch_key,
                 strict=strict,
                 **hvg_params,
             )
-        else:
+        elif global_score is not None:
             hvg_run_meta = {
                 "flavor_requested": str(flavor),
                 "flavor_used": "injected_global_score",
@@ -480,6 +503,7 @@ def highly_variable_genes(
                 flavor,
             )
 
+        global_scores: pd.Series | None = None
         if global_score is not None:
             gs = pd.to_numeric(pd.Series(global_score), errors="coerce").reindex(adata.var_names)
             gs_arr = gs.to_numpy(dtype=float)
@@ -501,7 +525,7 @@ def highly_variable_genes(
             top_mask = global_rank <= n_top_request
             adata.var["highly_variable"] = top_mask.to_numpy()
             adata.var["highly_variable_rank"] = global_rank.where(top_mask, np.nan).to_numpy()
-        else:
+        elif not defer_global_hvg:
             _flavor_for_scores = str(hvg_run_meta.get("flavor_used") or flavor)
             global_scores = _variability_raw_scores(
                 adata,
@@ -509,7 +533,6 @@ def highly_variable_genes(
                 flavor_used=_flavor_for_scores,
                 batch_key=batch_key,
             )
-            global_rank = global_scores.rank(ascending=False, method="average")
 
         append_meta: dict[str, Any] | None = None
         n_top_base: int | None = None
@@ -548,6 +571,7 @@ def highly_variable_genes(
                     hvg_mode=_struct_mode,
                     n_types=n_types_struct,
                     label_key=label_key,
+                    batch_key=batch_key,
                 )
                 mode_info = resolve_hvg_mode(
                     None,
@@ -572,18 +596,21 @@ def highly_variable_genes(
                 elif user_append_budget is None and mode_info.get("append_budget") is not None:
                     append_budget = int(mode_info["append_budget"])
                     append_budget_requested = int(append_budget)
-                _fine_target = min(2000, int(adata.n_vars), int(n_top_max))
-                if hvg_mode == "fine" and int(n_final) < _fine_target:
-                    n_final = _fine_target
-                    structure_detail = dict(structure_detail)
-                    structure_detail["hvg_mode"] = hvg_mode
-                    structure_detail["n_top_selected"] = int(n_final)
-                    rb = str(structure_detail.get("rule_branch") or "")
-                    if "fine_mode_floor" not in rb:
-                        structure_detail["rule_branch"] = f"{rb}+fine_mode_floor:{n_final}"
-                    ks = str(structure_detail.get("k_source") or "structure")
-                    if "fine_mode_floor" not in ks:
-                        structure_detail["k_source"] = f"{ks}+fine_mode_floor:{n_final}"
+                _mode_floor_val = mode_info.get("n_top_floor")
+                if _mode_floor_val is not None:
+                    _mode_target = min(int(_mode_floor_val), int(adata.n_vars), int(n_top_max))
+                    if int(n_final) < _mode_target:
+                        n_final = _mode_target
+                        structure_detail = dict(structure_detail)
+                        structure_detail["hvg_mode"] = hvg_mode
+                        structure_detail["n_top_selected"] = int(n_final)
+                        _ftag = f"{hvg_mode}_mode_floor"
+                        rb = str(structure_detail.get("rule_branch") or "")
+                        if _ftag not in rb:
+                            structure_detail["rule_branch"] = f"{rb}+{_ftag}:{n_final}"
+                        ks = str(structure_detail.get("k_source") or "structure")
+                        if _ftag not in ks:
+                            structure_detail["k_source"] = f"{ks}+{_ftag}:{n_final}"
             except _RECOVERABLE_ERRORS as exc:
                 msg = (
                     f"structure auto_n failed ({type(exc).__name__}: {exc}); "
@@ -631,6 +658,37 @@ def highly_variable_genes(
                         stacklevel=2,
                     )
                 append_budget = _cap
+            if defer_global_hvg:
+                _hvg_n_top_call = min(
+                    int(n_final) + (int(append_budget) if method == "append" else 0),
+                    adata.n_vars,
+                )
+                _progress(
+                    show,
+                    "global HVG pass (flavor=%s, n_top=%d, batch_key=%s) over %d genes x %d cells...",
+                    flavor,
+                    _hvg_n_top_call,
+                    batch_key,
+                    adata.n_vars,
+                    adata.n_obs,
+                )
+                hvg_run_meta = _run_hvg(
+                    adata,
+                    n_top_genes=_hvg_n_top_call,
+                    batch_key=batch_key,
+                    strict=strict,
+                    **hvg_params,
+                )
+                _flavor_for_scores = str(hvg_run_meta.get("flavor_used") or flavor)
+                global_scores = _variability_raw_scores(
+                    adata,
+                    flavor=flavor,
+                    flavor_used=_flavor_for_scores,
+                    batch_key=batch_key,
+                )
+                aggregated = global_scores
+            assert global_scores is not None
+            if method == "append":
                 _progress(
                     show, "auto: base list k=%d, then +%d more genes...", n_final, append_budget
                 )
@@ -957,7 +1015,15 @@ def _slim_copy_for_non_inplace(
         mat = adata.layers[lk]
         slim.layers[lk] = mat.copy() if hasattr(mat, "copy") else mat
     raw_attr = getattr(adata, "raw", None)
-    if raw_attr is not None and layer is None and "counts" not in slim.layers:
+    need_raw = (
+        raw_attr is not None
+        and layer is None
+        and (
+            "counts" not in slim.layers
+            or not _is_integer_counts_like(slim.layers["counts"])
+        )
+    )
+    if need_raw:
         slim.raw = raw_attr.to_adata() if hasattr(raw_attr, "to_adata") else raw_attr
     return slim
 
@@ -1383,6 +1449,25 @@ def _run_hvg_once(
 ) -> None:
     work_layer = _materialize_flavor_matrix(adata, flavor=flavor, counts_layer=counts_layer)
 
+    # Run scanpy on a lightweight wrapper with .X pointing at work_layer (zero
+    # matrix copy) so we avoid passing deprecated layer=/inplace= kwargs in
+    # scanpy 1.13+.
+    if work_layer is not None:
+        import anndata as ad
+
+        obs_df = (
+            adata.obs.loc[:, [batch_key]].copy()
+            if batch_key is not None and batch_key in adata.obs.columns
+            else pd.DataFrame(index=adata.obs.index)
+        )
+        target = ad.AnnData(
+            X=adata.layers[work_layer],
+            obs=obs_df,
+            var=adata.var.copy(),
+        )
+    else:
+        target = adata
+
     if flavor == "pearson_residuals":
         try:
             from scanpy.experimental.pp import highly_variable_genes as hvg_exp
@@ -1393,37 +1478,36 @@ def _run_hvg_once(
         pr_kwargs: dict[str, Any] = {
             "flavor": "pearson_residuals",
             "n_top_genes": n_top_genes,
-            "layer": work_layer,
-            "inplace": True,
             "subset": False,
             "check_values": True,
         }
         if batch_key is not None:
             pr_kwargs["batch_key"] = batch_key
-        hvg_exp(adata, **pr_kwargs)
-        return
-
-    kwargs: dict[str, Any] = {
-        "n_top_genes": n_top_genes,
-        "flavor": flavor,
-        "inplace": True,
-        "subset": False,
-    }
-    if flavor in _COUNTS_FLAVORS:
-        kwargs["layer"] = work_layer
-        kwargs["span"] = span
+        hvg_exp(target, **pr_kwargs)
     else:
-        if work_layer is not None:
-            kwargs["layer"] = work_layer
-        kwargs["n_bins"] = n_bins
-        kwargs["min_mean"] = min_mean
-        kwargs["max_mean"] = max_mean
-        kwargs["min_disp"] = min_disp
-        kwargs["max_disp"] = max_disp
-    if batch_key is not None:
-        kwargs["batch_key"] = batch_key
+        kwargs: dict[str, Any] = {
+            "n_top_genes": n_top_genes,
+            "flavor": flavor,
+            "subset": False,
+        }
+        if flavor in _COUNTS_FLAVORS:
+            kwargs["span"] = span
+        else:
+            kwargs["n_bins"] = n_bins
+            kwargs["min_mean"] = min_mean
+            kwargs["max_mean"] = max_mean
+            kwargs["min_disp"] = min_disp
+            kwargs["max_disp"] = max_disp
+        if batch_key is not None:
+            kwargs["batch_key"] = batch_key
+        sc.pp.highly_variable_genes(target, **kwargs)
 
-    sc.pp.highly_variable_genes(adata, **kwargs)
+    if target is not adata:
+        for col in _SCANPY_HVG_VAR_COLS:
+            if col in target.var.columns:
+                adata.var[col] = target.var[col].to_numpy()
+        if "hvg" in target.uns:
+            adata.uns["hvg"] = dict(target.uns["hvg"])
 
 
 def _materialize_flavor_matrix(adata: Any, *, flavor: str, counts_layer: str) -> str | None:
@@ -1487,7 +1571,7 @@ def _batch_merge_scores(
         # Missing rank (nbatches==0) sorts last in scanpy (na_position='last').
         rank_fill = float(np.nanmax(rank.to_numpy())) + 1.0 if rank.notna().any() else 1.0e9
         rank_f = rank.fillna(rank_fill)
-        if flavor == "seurat_v3_paper":
+        if flavor in ("seurat_v3_paper", "pearson_residuals"):
             # nbatches DESC primary, rank ASC secondary.
             return nbatches * 1.0e9 - rank_f
         # seurat_v3 (and any other rank-writing batch path): rank ASC primary.
@@ -1906,6 +1990,7 @@ def _apply_selection(
 
     if UNS_KEY not in adata.uns:
         adata.uns[UNS_KEY] = {}
+    adata.uns[UNS_KEY].pop("hvg_failed", None)
     adata.uns[UNS_KEY]["hvg"] = {
         **meta,
         "n_highly_variable": int(hv.sum()),

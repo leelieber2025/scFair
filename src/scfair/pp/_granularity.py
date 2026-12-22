@@ -198,7 +198,8 @@ def merge_peaks(
     rank = np.empty(n, dtype=np.int64)
     rank[order] = np.arange(n)
     parent = np.full(n, -1, dtype=np.int64)
-    valleys: list[float] | None = [] if return_valleys else None
+    merged_valleys: list[float] | None = [] if return_valleys else None
+    unmerged_edges: dict[tuple[int, int], float] | None = {} if return_valleys else None
 
     def find(x: int) -> int:
         root = x
@@ -221,15 +222,46 @@ def merge_peaks(
             if rj == ri:
                 continue
             lo, hi = (rj, ri) if rho[rj] < rho[ri] else (ri, rj)
-            v = float((rho[lo] - rho[i]) / max(float(rho[lo]), 1e-12))
-            if valleys is not None:
-                valleys.append(max(0.0, min(1.0, v)))
+            v = max(0.0, min(1.0, float((rho[lo] - rho[i]) / max(float(rho[lo]), 1e-12))))
             if v < depth:
+                if merged_valleys is not None:
+                    merged_valleys.append(v)
                 parent[lo] = hi  # pass too shallow: one population
+            elif unmerged_edges is not None:
+                pair = (lo, hi) if lo < hi else (hi, lo)
+                if pair not in unmerged_edges:
+                    # First meeting in descending density order is the saddle point.
+                    unmerged_edges[pair] = v
             ri = find(i)
     labels = np.array([find(i) for i in range(n)], dtype=np.int64)
-    if valleys is not None:
-        return labels, np.asarray(valleys, dtype=float)
+    if return_valleys:
+        roots = sorted({int(x) for x in labels})
+        if len(roots) >= 2 and unmerged_edges is not None:
+            surviving_edges: dict[tuple[int, int], float] = {}
+            for (a, b), v in unmerged_edges.items():
+                ra, rb = find(a), find(b)
+                if ra == rb:
+                    continue
+                pair = (ra, rb) if ra < rb else (rb, ra)
+                prev = surviving_edges.get(pair)
+                if prev is None or v < prev:
+                    surviving_edges[pair] = v
+            comp_parent = {r: r for r in roots}
+
+            def _cfind(x: int) -> int:
+                while comp_parent[x] != x:
+                    comp_parent[x] = comp_parent[comp_parent[x]]
+                    x = comp_parent[x]
+                return x
+
+            for ra, rb in surviving_edges:
+                ca, cb = _cfind(ra), _cfind(rb)
+                if ca != cb:
+                    comp_parent[ca] = cb
+            n_comp = len({_cfind(r) for r in roots})
+            inter_valleys = list(surviving_edges.values()) + [1.0] * max(0, n_comp - 1)
+            return labels, np.asarray(inter_valleys, dtype=float)
+        return labels, np.asarray(merged_valleys or [], dtype=float)
     return labels
 
 
@@ -399,12 +431,13 @@ def _embedding_3d(
     uns_umap = adata.uns.get("umap")
     saved_uns = dict(uns_umap) if had_uns and isinstance(uns_umap, dict) else uns_umap
     try:
-        sc.tl.umap(
-            adata,
-            n_components=n_components,
-            random_state=random_state,
-            neighbors_key=neighbors_key,
-        )
+        umap_kwargs: dict[str, Any] = {
+            "n_components": n_components,
+            "random_state": random_state,
+        }
+        if neighbors_key is not None:
+            umap_kwargs["neighbors_key"] = neighbors_key
+        sc.tl.umap(adata, **umap_kwargs)
         return np.asarray(adata.obsm["X_umap"], dtype=float)
     finally:
         if had_umap:
@@ -470,7 +503,18 @@ def estimate_n_populations(
     GranularityEstimate
     """
     X = embedding
-    if X is None:
+    if X is not None:
+        X_arr = np.asarray(X, dtype=float)
+        if X_arr.ndim != 2:
+            raise ValueError(
+                f"embedding must be a 2D array of shape (n_obs, d), got shape {X_arr.shape}."
+            )
+        if int(X_arr.shape[0]) != int(adata.n_obs):
+            raise ValueError(
+                f"embedding has {X_arr.shape[0]} rows, but adata has {adata.n_obs} cells (n_obs)."
+            )
+        X = X_arr
+    else:
         X = _embedding_3d(
             adata,
             n_components=n_components,
@@ -481,7 +525,7 @@ def estimate_n_populations(
         est = GranularityEstimate(None, "no_embedding", depth=depth)
     else:
         est = population_count_from_embedding(
-            np.asarray(X, dtype=float),
+            X,
             depth=depth,
             bandwidth=bandwidth,
             k_graph=k_graph,

@@ -296,27 +296,6 @@ def resolve_aligned_raw_counts(
             )
             continue
 
-        uns_meta = adata.uns.get(UNS_KEY)
-        raw_gene_list = uns_meta.get("raw_gene_list") if isinstance(uns_meta, dict) else None
-        if raw_gene_list is not None and source_name.startswith("layers"):
-            stored = np.asarray(raw_gene_list)
-            current = adata.var_names.to_numpy()
-            if len(stored) == adata.n_vars and not np.array_equal(stored, current):
-                logger.warning(
-                    "Counts from %s match n_vars but stored raw_gene_list order differs from "
-                    "adata.var_names. Refusing misaligned counts. "
-                    "Re-run store_raw_counts() on the current object.",
-                    source_name,
-                )
-                continue
-            if len(stored) != adata.n_vars:
-                logger.info(
-                    "raw_gene_list (%d genes) differs from current n_vars (%d). "
-                    "Using %s aligned to current genes.",
-                    len(stored),
-                    adata.n_vars,
-                    source_name,
-                )
         return mat
 
     return None
