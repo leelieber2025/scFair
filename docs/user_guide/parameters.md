@@ -51,7 +51,11 @@ scf.pp.highly_variable_genes(
 ### `batch_key`
 
 Forwarded to `scanpy.pp.highly_variable_genes`. scFair reuses that merge
-order for `"append"` and `"none"`. This is not Harmony / scVI / BBKNN.
+order for `"append"` (run at `k+m` to match `top-(k+m)`) and `"none"`.
+With `n_top_genes="auto"`, structure is estimated per batch and aggregated
+by median; if batches represent distinct tissues or conditions with
+non-overlapping cell types, pass a fixed `n_top_genes` to avoid
+underestimating total diversity. This is not Harmony / scVI / BBKNN.
 
 ```python
 scf.pp.highly_variable_genes(

@@ -30,9 +30,14 @@ for a strict size.
 
 ## Can scFair drop genes from the top `k`?
 
-No. `"append"` freezes the base. `"none"` is exact size `k`. Forced
-`marker_genes` with `marker_extra=False` can displace the lowest-ranked
-selected genes; that is a marker option, not append.
+Without `batch_key`, no: the global gene ranking does not depend on `k`, so
+`"append"` strictly contains `top-k` and equals `top-(k+m)`. With `batch_key`,
+scanpy's per-batch merge ranking depends on the requested `n_top_genes`, so
+scFair runs the batch merge at `k+m` to guarantee `"append"` equals
+`top-(k+m)`; a few borderline genes from a standalone `top-k` batch merge may
+therefore shift under `k+m`. Forced `marker_genes` with `marker_extra=False`
+can also displace the lowest-ranked selected genes; that is a marker option,
+not append.
 
 ## Do I need to cluster first?
 
@@ -79,8 +84,14 @@ scf.pp.highly_variable_genes(adata, options=HVGOptions(batch_key="batch"))
 That value is forwarded to scanpy on the global HVG pass. scFair reuses
 the merge order (`highly_variable_nbatches` + rank / dispersion), so
 `balance_method="none"` matches scanpy for the same flavor and
-`batch_key`. `seurat_v3` and `seurat_v3_paper` differ only when
-`batch_key` is set. This is not embedding-level integration.
+`batch_key`, and `balance_method="append"` runs the batch merge at `k+m`
+to match `top-(k+m)`. `seurat_v3` and `seurat_v3_paper` differ only when
+`batch_key` is set. When `n_top_genes="auto"` is used with `batch_key`,
+structure is estimated per batch and aggregated by median so batch shifts
+do not inflate the core count; if `batch_key` actually separates distinct
+tissues or conditions with non-overlapping cell types, per-batch median can
+underestimate total diversity — pass a fixed `n_top_genes` in that case.
+This is not embedding-level integration.
 
 ## Mitochondrial and ribosomal genes
 

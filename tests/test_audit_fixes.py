@@ -95,13 +95,104 @@ def test_merge_peaks_valleys_clear_vs_moderate_and_no_duplicates():
     )
     assert not ex["rule_branch"].startswith("long_shallow")
 
-    # Single blob still reports shallow internal valleys.
+    # Single homogeneous blob should not report micro-noise valleys or trigger LONG.
     nbrs_1, rho_1 = _knn_graph_and_density(X_one, 15, default_bandwidth(X_one.shape[0]))
     lab_1, val_1 = merge_peaks(rho_1, nbrs_1, 0.5, return_valleys=True)
     assert len(np.unique(lab_1)) == 1
-    if val_1.size > 0:
-        assert float(np.median(val_1)) < 0.5
-        assert float(np.mean(val_1 < 0.5)) == 1.0
+    vm_1 = float(np.median(val_1)) if val_1.size else float("nan")
+    fs_1 = float(np.mean(val_1 < 0.5)) if val_1.size else float("nan")
+    ex_1 = explain_structure_rule(
+        valley_median=vm_1,
+        frac_shallow=fs_1,
+        n_density_pops=1,
+        density_confidence="high",
+    )
+    assert not ex_1["rule_branch"].startswith("long_shallow")
+
+
+def test_merge_peaks_frac_shallow_informative_on_mixed_structure():
+    """Substantive shallow sub-valleys (>=0.15) keep frac_shallow informative when n_pop >= 2."""
+    rng = np.random.default_rng(10)
+    # Two well-separated groups, one of which has two overlapping sub-lobes.
+    lobe_a = rng.normal((0.0, 0.0, 0.0), 0.5, size=(250, 3))
+    lobe_b = rng.normal((1.8, 0.0, 0.0), 0.5, size=(250, 3))
+    far = rng.normal((10.0, 0.0, 0.0), 0.5, size=(250, 3))
+    X = np.vstack([lobe_a, lobe_b, far])
+    nbrs, rho = _knn_graph_and_density(X, 15, default_bandwidth(X.shape[0]))
+    labels, valleys = merge_peaks(rho, nbrs, 0.5, return_valleys=True)
+    assert len(np.unique(labels)) >= 2
+    assert valleys.size >= 1
+    assert np.all((valleys >= 0.0) & (valleys <= 1.0))
+
+
+def test_clear_clusters_k_monotonic_across_nd_and_n_obs():
+    """At deep valleys (vm=0.9), k must not drop from 5->6 or stay stuck at 1000 for 30 cores."""
+    for n_obs in (5_000, 50_000):
+        ks = [
+            select_n_top_from_structure(
+                valley_median=0.9,
+                frac_shallow=0.0,
+                n_density_pops=nd,
+                n_leiden=nd,
+                n_obs=n_obs,
+                density_confidence="high",
+            )
+            for nd in (5, 6, 11, 12, 20, 30)
+        ]
+        assert ks == sorted(ks), f"Non-monotonic at n_obs={n_obs}: {ks}"
+        assert ks[-1] == 3000
+
+
+def test_auto_balanced_does_not_apply_1500_floor():
+    """Auto-resolved balanced (n_top_floor=None) must not trigger balanced_mode_floor."""
+    from scfair.pp._diagnosis import resolve_hvg_mode
+
+    auto_info = resolve_hvg_mode(mode="auto", n_density_pops=8, n_obs=10_000)
+    assert auto_info["mode"] == "balanced"
+    assert auto_info["n_top_floor"] is None
+
+    for n_obs in (9_999, 10_000):
+        ex = explain_structure_rule(
+            valley_median=0.9,
+            frac_shallow=0.0,
+            n_density_pops=8,
+            n_leiden=8,
+            n_obs=n_obs,
+            density_confidence="high",
+            hvg_mode=auto_info["mode"],
+            n_top_floor=auto_info["n_top_floor"],
+        )
+        assert ex["n_top"] == 1000
+        assert "balanced_mode_floor" not in ex["rule_branch"]
+
+
+def test_disjoint_batch_compositions_emit_warning():
+    """Batches with non-overlapping cell-type markers should warn about underestimation."""
+    rng = np.random.default_rng(19)
+    n_vars = 600
+    n_per = 40
+    rows = []
+    batch_labels = []
+    for b in range(3):
+        for t in range(2):
+            rates = np.full(n_vars, 0.2, dtype=float)
+            # Completely disjoint marker blocks per batch.
+            start = (b * 2 + t) * 80
+            rates[start : start + 80] = 20.0
+            rows.append(rng.poisson(rates, size=(n_per, n_vars)).astype(np.float32))
+            batch_labels.extend([f"tissue_{b}"] * n_per)
+    X = np.vstack(rows)
+    adata = ad.AnnData(X=X)
+    adata.obs_names = [f"c{i}" for i in range(X.shape[0])]
+    adata.var_names = [f"g{i}" for i in range(n_vars)]
+    adata.obs["batch"] = pd.Categorical(batch_labels)
+    adata.layers["counts"] = X.copy()
+
+    with pytest.warns(UserWarning, match="distinct tissues or conditions|differ substantially"):
+        feat = estimate_structure_features(adata, batch_key="batch", n_hvg=100, random_state=0)
+    assert feat["batch_structure_mode"] == "per_batch_median"
+    assert feat["batch_hvg_jaccard_median"] is not None
+    assert feat["batch_hvg_jaccard_median"] < 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +413,8 @@ def test_non_default_mean_disp_cutoffs_emit_warning():
 
 
 def test_mode_compact_balanced_fine_floors_differ():
+    from scfair.pp._diagnosis import resolve_hvg_mode
+
     common = dict(
         valley_median=0.85,
         frac_shallow=0.05,
@@ -329,9 +422,18 @@ def test_mode_compact_balanced_fine_floors_differ():
         n_obs=3_000,
         density_confidence="high",
     )
-    k_compact = select_n_top_from_structure(hvg_mode="compact", **common)
-    k_balanced = select_n_top_from_structure(hvg_mode="balanced", **common)
-    k_fine = select_n_top_from_structure(hvg_mode="fine", **common)
+    info_c = resolve_hvg_mode(mode="compact")
+    info_b = resolve_hvg_mode(mode="balanced")
+    info_f = resolve_hvg_mode(mode="fine")
+    k_compact = select_n_top_from_structure(
+        hvg_mode=info_c["mode"], n_top_floor=info_c["n_top_floor"], **common
+    )
+    k_balanced = select_n_top_from_structure(
+        hvg_mode=info_b["mode"], n_top_floor=info_b["n_top_floor"], **common
+    )
+    k_fine = select_n_top_from_structure(
+        hvg_mode=info_f["mode"], n_top_floor=info_f["n_top_floor"], **common
+    )
     assert k_compact == 1000
     assert k_balanced == 1500
     assert k_fine == 2000

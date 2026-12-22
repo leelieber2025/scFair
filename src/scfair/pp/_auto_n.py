@@ -245,8 +245,6 @@ def explain_structure_rule(
         mode_floor_k: int | None = int(n_top_floor)
     elif mode_l == "fine":
         mode_floor_k = 2000
-    elif mode_l == "balanced":
-        mode_floor_k = 1500
     else:
         mode_floor_k = None
     n_types_i = int(n_types) if n_types is not None else None
@@ -463,7 +461,13 @@ def explain_structure_rule(
         and nd >= 12
     )
     v7_checks = {
-        "n_obs_ok": n_cells is not None and n_cells >= int(atlas_n_obs),
+        "n_obs_ok": (
+            n_cells is not None
+            and (
+                n_cells >= int(atlas_n_obs)
+                or (np.isfinite(nd) and nd >= 20.0 and n_cells >= 2_000)
+            )
+        ),
         "nd_in_band": (
             np.isfinite(nd)
             and nd >= float(fine_nd_lo)
@@ -492,8 +496,9 @@ def explain_structure_rule(
             v7_band_miss=v7_miss,
         )
 
-    # SHORT-hard
-    if np.isfinite(vm) and vm >= 0.80 and np.isfinite(nd) and nd >= 6:
+    # SHORT-hard: deep valleys (vm >= 0.80) start at nd >= 2 so well-separated
+    # datasets do not drop from 1500 to 1000 between 5 and 6 cores.
+    if np.isfinite(vm) and vm >= 0.80 and np.isfinite(nd) and nd >= 2:
         return _emit(500, "short_hard_vm0.80_nd6", v7_band_miss=v7_miss)
     if np.isfinite(vm) and vm >= 0.70 and np.isfinite(nd) and nd >= 12:
         return _emit(500, "short_hard_vm0.70_nd12", v7_band_miss=v7_miss)
@@ -1018,6 +1023,7 @@ def estimate_structure_features(
             max_batches = 8
             chosen = eligible[:max_batches]
             batch_feats: list[dict[str, Any]] = []
+            batch_hvg_sets: list[set[str]] = []
             for b in chosen:
                 mask = (b_series == b).to_numpy()
                 sub = adata[mask]
@@ -1039,6 +1045,7 @@ def estimate_structure_features(
                 )
                 if f_b.get("n_density_pops") is not None:
                     batch_feats.append(f_b)
+                    batch_hvg_sets.append(set(map(str, e_b.var_names)))
             if batch_feats:
                 agg = _aggregate_structure_features(batch_feats)
                 agg["n_obs"] = int(adata.n_obs)
@@ -1046,6 +1053,39 @@ def estimate_structure_features(
                 agg["batch_structure_mode"] = "per_batch_median"
                 agg["n_batches_estimated"] = len(batch_feats)
                 agg["n_batches_total"] = int(len(vc))
+                per_batch_nd = [int(f["n_density_pops"]) for f in batch_feats]
+                agg["per_batch_n_density_pops"] = per_batch_nd
+                hvg_jaccards: list[float] = []
+                if len(batch_hvg_sets) >= 2 and int(adata.n_vars) >= 100 and int(n_hvg) < int(0.5 * adata.n_vars):
+                    for idx_a in range(len(batch_hvg_sets)):
+                        for idx_b in range(idx_a + 1, len(batch_hvg_sets)):
+                            sa, sb = batch_hvg_sets[idx_a], batch_hvg_sets[idx_b]
+                            union = len(sa | sb)
+                            if union > 0:
+                                hvg_jaccards.append(len(sa & sb) / float(union))
+                med_jaccard = float(np.median(hvg_jaccards)) if hvg_jaccards else None
+                agg["batch_hvg_jaccard_median"] = med_jaccard
+                nd_spread_high = (
+                    len(per_batch_nd) >= 2
+                    and max(per_batch_nd) >= 2 * max(1, min(per_batch_nd))
+                    and (max(per_batch_nd) - min(per_batch_nd)) >= 3
+                )
+                comp_divergent = med_jaccard is not None and med_jaccard < 0.25
+                if nd_spread_high or comp_divergent:
+                    warnings.warn(
+                        f"Per-batch structure estimates for batch_key={batch_key!r} differ "
+                        f"substantially across batches (per-batch cores={per_batch_nd}"
+                        + (
+                            f", median HVG Jaccard={med_jaccard:.2f}"
+                            if med_jaccard is not None
+                            else ""
+                        )
+                        + "). If batches represent distinct tissues or conditions with "
+                        "non-overlapping cell types, per-batch median may underestimate total "
+                        "diversity; consider passing a fixed n_top_genes.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
                 return agg
         warnings.warn(
             f"batch_key={batch_key!r} batches are too small for per-batch structure "

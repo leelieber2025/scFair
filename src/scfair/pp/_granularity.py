@@ -178,6 +178,12 @@ def knn_graph(X: np.ndarray, k: int) -> np.ndarray:
     return idx[:, 1:]
 
 
+# Minimum valley depth to count a merged sub-peak pass as substantive
+# shallow structure rather than finite-sample kNN density noise inside a
+# homogeneous Gaussian blob.
+_MIN_VALLEY_PROMINENCE = 0.15
+
+
 def merge_peaks(
     rho: np.ndarray,
     nbrs: np.ndarray,
@@ -224,7 +230,7 @@ def merge_peaks(
             lo, hi = (rj, ri) if rho[rj] < rho[ri] else (ri, rj)
             v = max(0.0, min(1.0, float((rho[lo] - rho[i]) / max(float(rho[lo]), 1e-12))))
             if v < depth:
-                if merged_valleys is not None:
+                if merged_valleys is not None and v >= _MIN_VALLEY_PROMINENCE:
                     merged_valleys.append(v)
                 parent[lo] = hi  # pass too shallow: one population
             elif unmerged_edges is not None:
@@ -236,6 +242,7 @@ def merge_peaks(
     labels = np.array([find(i) for i in range(n)], dtype=np.int64)
     if return_valleys:
         roots = sorted({int(x) for x in labels})
+        substantive_merged = list(merged_valleys or [])
         if len(roots) >= 2 and unmerged_edges is not None:
             surviving_edges: dict[tuple[int, int], float] = {}
             for (a, b), v in unmerged_edges.items():
@@ -260,8 +267,8 @@ def merge_peaks(
                     comp_parent[ca] = cb
             n_comp = len({_cfind(r) for r in roots})
             inter_valleys = list(surviving_edges.values()) + [1.0] * max(0, n_comp - 1)
-            return labels, np.asarray(inter_valleys, dtype=float)
-        return labels, np.asarray(merged_valleys or [], dtype=float)
+            return labels, np.asarray(inter_valleys + substantive_merged, dtype=float)
+        return labels, np.asarray(substantive_merged, dtype=float)
     return labels
 
 
