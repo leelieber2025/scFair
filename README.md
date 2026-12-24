@@ -18,7 +18,7 @@ from fair subpopulation marker coverage:
 
 | Track | `adata.var` column | What scFair does |
 |-------|--------------------|------------------|
-| **Track A: PCA / clustering HVGs** | `highly_variable` *(Scanpy default)* | Default **`n_top_genes="auto", balance_method="auto"`** runs a single lightweight PCA+kNN pass and conservatively prunes unstructured white-noise HVGs (`Moran Z < 2.0`, max 30% pruned). Pass an integer (e.g. `n_top_genes=2000`) to strictly lock the Track A count. |
+| **Track A: PCA / clustering HVGs** | `highly_variable` *(Scanpy default)* | Default **`n_top_genes="auto", balance_method="auto"`** runs a single lightweight PCA+kNN pass and conservatively prunes unstructured white-noise HVGs using empirical decoy-null calibrated Moran's I Z-scores (`max(2.0, null_q95)`, max 30% pruned). Pass an integer (e.g. `n_top_genes=2000`) to strictly lock the Track A count. |
 | **Track B: Fair marker coverage** | `highly_variable_coverage` *(superset of Track A)* | Computed in the same pass (or standalone via `scf.pp.select_coverage_genes`). Uses water-filling max-min quotas with detection-rate (`in ≥ 20%`, `diff ≥ 10%`, `out ≤ 50%`), mito/ribo exclusion, and cross-batch matched consistency to retain specific markers for every discovered subpopulation without distorting PCA. |
 
 Explicit `balance_method` modes remain available: `"auto"` (default dual-track),
@@ -102,7 +102,7 @@ print(est.n_populations, est.confidence)
 
 ## Status
 
-**1.0.0.** Import as `import scfair as scf` and use names in
+**1.0.0rc1.** Import as `import scfair as scf` and use names in
 `scfair.__all__` and `scf.pp`. See the
 [API reference](https://scfair.readthedocs.io/en/latest/api/index.html).
 

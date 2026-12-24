@@ -180,7 +180,8 @@ def _morans_i_and_z_sparse(
         xTr = r_ind @ X_arr
 
     numer = xTWx - mu * xTr - mu * cTx + (mu ** 2) * S0
-    I_val = np.where(denom > 1e-12, (n / S0) * (numer / denom), np.nan)
+    I_val = np.full(numer.shape, np.nan, dtype=np.float64)
+    np.divide((n / S0) * numer, denom, out=I_val, where=denom > 1e-12)
     Z_val = np.where(np.isfinite(I_val), (I_val - E_I) / sd_I, -np.inf)
     return I_val, Z_val
 
@@ -214,6 +215,50 @@ def _build_graph_context(
     return {"batch_graphs": batch_graphs, "pooled_graph": pooled_graph}
 
 
+def _permute_columns_independently(
+    X: sp.spmatrix | np.ndarray,
+    rng: np.random.Generator,
+) -> sp.spmatrix | np.ndarray:
+    """Independently permute each column across rows (cells), preserving sparsity & marginals."""
+    n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
+    if n_rows <= 1 or n_cols == 0:
+        return X.copy()
+    if sp.issparse(X):
+        X_csc = X.tocsc()
+        indptr = X_csc.indptr.copy()
+        data = X_csc.data.copy()
+        new_indices = np.empty_like(X_csc.indices)
+        for j in range(n_cols):
+            start, end = int(indptr[j]), int(indptr[j + 1])
+            k = end - start
+            if k > 0:
+                if k == n_rows:
+                    perm = rng.permutation(n_rows)
+                    data[start:end] = data[start:end][perm]
+                    new_indices[start:end] = np.arange(n_rows, dtype=new_indices.dtype)
+                else:
+                    chosen = rng.choice(n_rows, size=k, replace=False)
+                    order = np.argsort(chosen)
+                    new_indices[start:end] = chosen[order]
+                    data[start:end] = data[start:end][order]
+        return sp.csc_matrix((data, new_indices, indptr), shape=X_csc.shape)
+    arr = np.asarray(X, dtype=np.float64).copy()
+    for j in range(n_cols):
+        rng.shuffle(arr[:, j])
+    return arr
+
+
+def _combine_batch_z(z_list: list[np.ndarray]) -> np.ndarray:
+    """Combine per-batch Moran Z arrays via max(Stouffer Z, max Z)."""
+    z_mat = np.vstack(z_list)
+    n_fin = np.sum(np.isfinite(z_mat), axis=0)
+    z_stouffer = np.where(
+        n_fin > 0, np.nansum(z_mat, axis=0) / np.sqrt(np.maximum(n_fin, 1.0)), -np.inf
+    )
+    z_max = np.where(n_fin > 0, np.nanmax(z_mat, axis=0), -np.inf)
+    return np.maximum(z_stouffer, z_max)
+
+
 def _prune_from_context(
     ad_log: ad.AnnData,
     valid_base: list[str],
@@ -223,8 +268,20 @@ def _prune_from_context(
     min_genes: int = 500,
     max_frac: float | None = None,
     method_label: str = "prune",
+    calibrate_null: bool = True,
+    null_quantile: float = 0.95,
+    n_decoys: int = 200,
+    random_state: int = 0,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Single source of truth for Moran-Z noise pruning (used by both ``prune`` and ``auto``)."""
+    """Single source of truth for Moran-Z noise pruning (used by both ``prune`` and ``auto``).
+
+    When ``calibrate_null=True`` (default), permutes up to ``n_decoys`` sampled
+    base genes across cells (within each batch when ``batch_key`` is set) and
+    scores them with the exact same Moran's I + batch-combination statistic.
+    The effective pruning threshold is ``max(min_z, quantile(Z_decoy, null_quantile))``,
+    automatically cancelling both zero-inflation heavy tails and multi-batch
+    multiple-testing inflation.
+    """
     n_base = len(valid_base)
     floor_n = min(int(min_genes), n_base)
     if max_frac is not None:
@@ -235,6 +292,8 @@ def _prune_from_context(
         return list(valid_base), {
             "method": method_label,
             "min_z": float(min_z),
+            "effective_min_z": float(min_z),
+            "empirical_null_q95": None,
             "max_frac": max_frac,
             "min_genes": int(floor_n),
             "n_base": n_base,
@@ -247,34 +306,52 @@ def _prune_from_context(
     batch_graphs = ctx["batch_graphs"]
     pooled_graph = ctx["pooled_graph"]
     Z_series: pd.Series | None = None
+    z_decoy: np.ndarray | None = None
     mode_tag = "pooled"
+
+    rng = np.random.default_rng(int(random_state) + 1729)
+    decoy_genes: list[str] = []
+    if calibrate_null and n_base > 0 and int(n_decoys) > 0:
+        n_d = min(int(n_decoys), n_base)
+        decoy_idx = rng.choice(n_base, size=n_d, replace=False)
+        decoy_genes = [valid_base[int(i)] for i in decoy_idx]
 
     if batch_graphs:
         z_list = [
             _morans_i_and_z_sparse(sub_b_log[:, valid_base].X, sub_b_graph.obsp["connectivities"])[1]
             for _, sub_b_log, sub_b_graph in batch_graphs
         ]
-        z_mat = np.vstack(z_list)
-        n_fin = np.sum(np.isfinite(z_mat), axis=0)
-        z_stouffer = np.where(
-            n_fin > 0, np.nansum(z_mat, axis=0) / np.sqrt(np.maximum(n_fin, 1.0)), -np.inf
-        )
-        z_max = np.where(n_fin > 0, np.nanmax(z_mat, axis=0), -np.inf)
         # Keep if combined Stouffer Z passes (no sample-size shrinkage from splitting
         # into batches) OR if any batch has clear local structure (preserves
         # donor-restricted / disease-specific cell types).
-        Z_series = pd.Series(np.maximum(z_stouffer, z_max), index=valid_base)
+        Z_series = pd.Series(_combine_batch_z(z_list), index=valid_base)
         mode_tag = f"per_batch_stouffer_max({len(z_list)})"
+        if decoy_genes:
+            z_decoy_list = [
+                _morans_i_and_z_sparse(
+                    _permute_columns_independently(sub_b_log[:, decoy_genes].X, rng),
+                    sub_b_graph.obsp["connectivities"],
+                )[1]
+                for _, sub_b_log, sub_b_graph in batch_graphs
+            ]
+            z_decoy = _combine_batch_z(z_decoy_list)
     elif pooled_graph is not None:
         _, z_all = _morans_i_and_z_sparse(
             ad_log[:, valid_base].X, pooled_graph.obsp["connectivities"]
         )
         Z_series = pd.Series(z_all, index=valid_base)
+        if decoy_genes:
+            _, z_decoy = _morans_i_and_z_sparse(
+                _permute_columns_independently(ad_log[:, decoy_genes].X, rng),
+                pooled_graph.obsp["connectivities"],
+            )
 
     if Z_series is None:
         return list(valid_base), {
             "method": method_label,
             "min_z": float(min_z),
+            "effective_min_z": float(min_z),
+            "empirical_null_q95": None,
             "max_frac": max_frac,
             "min_genes": int(floor_n),
             "n_base": n_base,
@@ -284,7 +361,15 @@ def _prune_from_context(
             "reason": "too_few_cells_or_pcs",
         }
 
-    kept = [g for g in valid_base if float(Z_series[g]) >= float(min_z)]
+    null_q: float | None = None
+    eff_min_z = float(min_z)
+    if z_decoy is not None:
+        fin_d = z_decoy[np.isfinite(z_decoy)]
+        if fin_d.size >= 10:
+            null_q = float(np.quantile(fin_d, float(null_quantile)))
+            eff_min_z = max(float(min_z), null_q)
+
+    kept = [g for g in valid_base if float(Z_series[g]) >= eff_min_z]
     if len(kept) < floor_n:
         top_set = set(Z_series.sort_values(ascending=False).index[:floor_n].tolist())
         kept = [g for g in valid_base if g in top_set]
@@ -293,6 +378,9 @@ def _prune_from_context(
     return kept, {
         "method": method_label,
         "min_z": float(min_z),
+        "effective_min_z": float(eff_min_z),
+        "empirical_null_q95": null_q,
+        "n_decoys": len(decoy_genes),
         "max_frac": max_frac,
         "min_genes": int(floor_n),
         "n_base": n_base,
@@ -338,6 +426,7 @@ def _prune_unstructured_hvgs(
         min_genes=min_genes,
         max_frac=max_frac,
         method_label="prune",
+        random_state=random_state,
     )
 
 
@@ -1201,6 +1290,7 @@ def _run_auto_dual_track(
             min_genes=int(prune_min_genes),
             max_frac=float(prune_max_frac),
             method_label="auto_prune",
+            random_state=random_state,
         )
     else:
         kept_pca = list(valid_base)

@@ -6,7 +6,7 @@ tables and figures.
 | Notebook | What it does |
 |----------|----------------|
 | {doc}`pbmc3k_first_analysis` | Public PBMC 3k. Load, QC, default scFair, Leiden / UMAP. No labels. |
-| {doc}`pbmc10k_hvg_compare` | Labeled PBMC 10k. Exact top-2000 vs top-2000 + append, same Leiden recipe. |
+| {doc}`pbmc10k_hvg_compare` | Labeled PBMC 10k. Exact top-2000 vs scFair 1.0 dual-track (Track A + Track B), same Leiden recipe. |
 
 {doc}`pbmc3k_first_analysis` downloads its own data.
 
@@ -43,7 +43,7 @@ Auto-downloaded public dataset
 :link: pbmc10k_hvg_compare
 :link-type: doc
 
-Majority-vote clustering error, top-2000 vs top-2000 + append.
+Track A clustering + Track B marker coverage, top-2000 vs scFair 1.0 dual-track.
 +++
 Needs the labeled h5ad under `examples/data/`
 :::

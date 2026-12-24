@@ -8,8 +8,10 @@ Public surface: the names below, plus `scfair.__version__`. Everything else
 in `scfair.pp` is an implementation detail.
 
 Signatures come from the source docstrings. Defaults are
-`n_top_genes="auto"` and `balance_method="append"` (set equals
-`top-(k+m)`). Usage: {doc}`../quickstart`, {doc}`../user_guide/method`.
+`n_top_genes="auto"` and `balance_method="auto"` (single-pass dual-track:
+Track A `highly_variable` with noise pruning + Track B
+`highly_variable_coverage` with fair marker coverage). Usage:
+{doc}`../quickstart`, {doc}`../user_guide/method`.
 
 ## Preprocessing (`scfair.pp`)
 
@@ -21,6 +23,7 @@ Signatures come from the source docstrings. Defaults are
    :nosignatures:
 
    highly_variable_genes
+   select_coverage_genes
    HVGOptions
    diagnose_from_labels
    estimate_n_populations

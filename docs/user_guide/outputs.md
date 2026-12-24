@@ -4,26 +4,41 @@
 
 | Column | Meaning |
 |--------|---------|
-| `highly_variable` | Final gene mask |
-| `highly_variable_rank` | Rank among selected genes; **NaN** if not selected |
-| `scfair_score` | Score used for ranking. `uns["scfair"]["hvg"]["scfair_score_note"]` names the statistic (`variances_norm` for `seurat_v3`). It is not a probability. |
+| `highly_variable` | **Track A** gene mask (used by `sc.tl.pca`, neighbors, Leiden, UMAP) |
+| `highly_variable_coverage` | **Track B** fair marker-coverage superset mask (always written in `balance_method="auto"` or when `HVGOptions(coverage=True)` / `select_coverage_genes` is called; cleared on non-coverage calls) |
+| `highly_variable_coverage_added` | Boolean mask of genes added by Track B beyond Track A |
+| `highly_variable_rank` | Rank among Track A selected genes; **NaN** if not selected |
+| `scfair_score` | Score used for global ranking (`uns["scfair"]["hvg"]["scfair_score_note"]` names the statistic, e.g. `variances_norm` for `seurat_v3`). Not a probability. |
 
 Scanpy flavor columns (for example `variances_norm`) may also be present.
 
-## `adata.uns["scfair"]["hvg"]`
+## `adata.uns["scfair"]`
 
 Written on every successful call:
 
 ```python
 h = adata.uns["scfair"]["hvg"]
-h["n_top_genes_used"]          # base k
-h["n_highly_variable_final"]   # |selected|, including the append tail
-h.get("auto_message")
-h.get("auto_n")
+h["n_top_genes_used"]          # Track A base k
+h["n_highly_variable_final"]   # |Track A|
+h.get("auto_message")          # One-line summary of Track A + Track B
+h.get("prune")                 # Pruning stats (n_pruned, effective_min_z, empirical_null_q95)
 h.get("diagnosis")
+
+cov = adata.uns["scfair"]["coverage"]
+cov["n_added"]                 # Genes added by Track B beyond Track A
+cov["n_total"]                 # |Track B|
+cov["min_coverage_before"]     # Worst-cluster marker coverage before Track B
+cov["min_coverage_after"]      # Worst-cluster marker coverage after Track B
+cov["cluster_summary"]         # HDF5-safe DataFrame: per-cluster coverage & single_batch_only flag
 ```
 
-If the call fails after partial writes, HVG columns are rolled back when
+`cluster_summary` is stored as a `pandas.DataFrame` (columns: `cluster`,
+`n_cells`, `n_batches_supported`, `single_batch_only`, `n_candidates`,
+`coverage_before`, `coverage_after`, `n_added`, `deficit_remaining`) so
+`adata.write_h5ad(...)` succeeds even when cell-type or batch labels contain
+`'/'`.
+
+If a call fails after partial writes, HVG columns are rolled back when
 possible and `uns["scfair"]["hvg_failed"]` records the error (cleared on
 a subsequent successful call).
 
@@ -44,5 +59,6 @@ universe.
 
 | Function | Effect |
 |----------|--------|
+| {func}`scfair.pp.select_coverage_genes` | Builds or refines Track B (`highly_variable_coverage`) on top of any base HVG mask and writes `uns["scfair"]["coverage"]`. |
 | {func}`scfair.pp.diagnose_from_labels` | Returns an imbalance report. Does not write to `adata`. |
 | {func}`scfair.pp.estimate_n_populations` | Returns a `GranularityEstimate` and stores it under `uns["scfair"]["granularity"]` (override with `key_added=`). |

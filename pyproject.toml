@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "scfair"
 dynamic = ["version"]
-description = "HVG selection for scRNA-seq: structure-aware auto list size (n) plus same-rank append at the cutoff, with diagnostics"
+description = "Single-pass dual-track HVG selection for single-cell RNA-seq: clean PCA gene sets plus fair subpopulation marker coverage"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -22,7 +22,7 @@ keywords = [
     "bioinformatics",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

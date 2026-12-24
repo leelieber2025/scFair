@@ -6,52 +6,71 @@ First call: {doc}`quickstart`. Method: {doc}`user_guide/method`.
 
 | Goal | Call |
 |------|------|
-| Default HVG | {func}`scfair.pp.highly_variable_genes` |
-| Locked protocol | same, with `n_top_genes=2000` |
-| Match scanpy's gene set | `n_top_genes=2000, balance_method="none"` (and the same `batch_key` if any) |
+| Default dual-track HVG (Track A + Track B) | {func}`scfair.pp.highly_variable_genes` |
+| Locked Track A length + Track B coverage | same, with `n_top_genes=2000` |
+| Match scanpy's exact `top-k` gene set | `n_top_genes=2000, balance_method="none"` (and the same `batch_key` if any) |
+| Standalone Track B after your own clustering | {func}`scfair.pp.select_coverage_genes` |
 | How many populations | {func}`scfair.pp.estimate_n_populations` after `sc.pp.neighbors` |
 | Imbalance tips from labels | {func}`scfair.pp.diagnose_from_labels` |
 
-## Is `append` different from a larger `k`?
+## Why are there two HVG masks (`highly_variable` and `highly_variable_coverage`)?
 
-Under the default filtering and marker settings, no. When enough genes are
-available, `append` with base `k` and budget `m` selects the same genes as
-`balance_method="none"` with `n_top_genes=k+m`. Auto chooses `k`, then the
-tail is a fixed-length extension. Gene filters, forced markers, or a small
-gene matrix can change the final set. Metadata records the base and tail
-separately.
+A single HVG list faces a trade-off:
+- **PCA / clustering** wants a clean variance spectrum without unstructured
+  white-noise genes and without hundreds of forced extra markers distorting
+  global axes (**Track A**: `adata.var["highly_variable"]`).
+- **Subsetting, cell-type annotation, scVI, reference mapping, and gene panels**
+  want every subpopulation — including closely related sister subtypes and rare
+  types — to keep its specific markers (**Track B**:
+  `adata.var["highly_variable_coverage"]`).
 
-## Why is my list larger than `n_top_genes`?
+Default `balance_method="auto"` builds both masks in **one** lightweight
+PCA + kNN pass.
 
-Append is on by default. Final size is about `base_k + append_budget`
-(floor **200**, up to **300** on auto when density cores are high).
-Use `balance_method="none"` or `options=HVGOptions(append_budget=0)`
-for a strict size.
+## Why is Track A smaller than 2000 under `n_top_genes="auto"`?
 
-## Can scFair drop genes from the top `k`?
+When `n_top_genes="auto"` and `balance_method="auto"`, Track A starts from the
+global top-2000 ranking and conservatively prunes unstructured white-noise HVGs
+using Moran's I permutation-null Z-scores calibrated against permuted decoy
+genes (capped at 30% pruned, floor 1000).
 
-Without `batch_key`, no: the global gene ranking does not depend on `k`, so
-`"append"` strictly contains `top-k` and equals `top-(k+m)`. With `batch_key`,
-scanpy's per-batch merge ranking depends on the requested `n_top_genes`, so
-scFair runs the batch merge at `k+m` to guarantee `"append"` equals
-`top-(k+m)`; a few borderline genes from a standalone `top-k` batch merge may
-therefore shift under `k+m`. Forced `marker_genes` with `marker_extra=False`
-can also displace the lowest-ranked selected genes; that is a marker option,
-not append.
+If your protocol requires an exact count (e.g. strictly 2000 genes in
+`adata.var["highly_variable"]`), pass an integer:
+
+```python
+scf.pp.highly_variable_genes(adata, n_top_genes=2000)
+```
+
+Passing an integer skips pruning on Track A while still building Track B
+(`highly_variable_coverage`). Pass `balance_method="none"` to skip Track B as
+well.
+
+## What happened to `balance_method="append"`?
+
+`balance_method="append"` is still supported for backwards compatibility, but
+it is no longer the default in 1.0. Benchmarks showed that appending 200
+same-rank genes (`top-(k+m)`) improves marker recall only slightly over random
+additions, whereas separating Track A (`highly_variable`) from targeted Track B
+(`highly_variable_coverage`) lifts worst-cluster marker recall substantially
+without hurting PCA clustering.
 
 ## Do I need to cluster first?
 
-No. The default auto-size estimator runs an internal Leiden clustering on a
-temporary representation, but you do not need to supply cluster labels or run
-clustering beforehand. A fixed `n_top_genes` skips this structure-estimation
-step.
+No. Default `balance_method="auto"` runs one internal PCA + kNN + Leiden pass
+on a temporary copy to prune noise and build Track B. If you already have
+clusters (or curated cell-type labels), you can pass them to
+`scf.pp.select_coverage_genes(adata, groupby="leiden")`.
 
 ## What counts matrix do I need?
 
-Raw **integer** counts in `.X` or a counts layer. Log-normalized
-matrices are the wrong input for `flavor="seurat_v3"`. If integer `.X`
-and `layers["counts"]` both exist and disagree, pass `layer=`
-explicitly; scFair will not overwrite your layer.
+Raw **integer** counts in `.X` or `layers["counts"]`. Log-normalized matrices
+are the wrong input for `flavor="seurat_v3"`. If integer `.X` and
+`layers["counts"]` both exist and disagree, pass `layer=` explicitly; scFair
+will not overwrite your layer.
+
+Scaled/centered matrices (containing negative values) without a raw counts
+layer cannot be used for Track B Wilcoxon marker ranking — scFair emits a
+`UserWarning` and returns 0 added coverage genes instead of failing silently.
 
 ## How do I restore counts after `store_raw=True`?
 
@@ -65,15 +84,15 @@ full = scf.pp.restore_raw_counts(adata, full_genes=True)
 scf.pp.restore_raw_counts(adata, inplace=True)  # current genes, into .X
 ```
 
-If you already stored full counts in `adata.raw` (the usual scanpy
-pattern) and did not pass `store_raw=True`,
-`restore_raw_counts(..., full_genes=True)` uses that `.raw` matrix.
-
-By default the call does **not** write `uns["scfair"]["raw_snapshot"]`.
+If you already stored full counts in `adata.raw` (the usual scanpy pattern)
+and did not pass `store_raw=True`, `restore_raw_counts(..., full_genes=True)`
+uses that `.raw` matrix. By default, `uns["scfair"]["raw_snapshot"]` is **not**
+written.
 
 ## Multi-batch data
 
-`batch_key` is on {class}`scfair.pp.HVGOptions`:
+Pass `batch_key` via {class}`scfair.pp.HVGOptions` (or directly to
+{func}`scfair.pp.select_coverage_genes`):
 
 ```python
 from scfair.pp import HVGOptions
@@ -81,29 +100,33 @@ from scfair.pp import HVGOptions
 scf.pp.highly_variable_genes(adata, options=HVGOptions(batch_key="batch"))
 ```
 
-That value is forwarded to scanpy on the global HVG pass. scFair reuses
-the merge order (`highly_variable_nbatches` + rank / dispersion), so
-`balance_method="none"` matches scanpy for the same flavor and
-`batch_key`, and `balance_method="append"` runs the batch merge at `k+m`
-to match `top-(k+m)`. `seurat_v3` and `seurat_v3_paper` differ only when
-`batch_key` is set. When `n_top_genes="auto"` is used with `batch_key`,
-structure is estimated per batch and aggregated by median so batch shifts
-do not inflate the core count; if `batch_key` actually separates distinct
-tissues or conditions with non-overlapping cell types, per-batch median can
-underestimate total diversity — pass a fixed `n_top_genes` in that case.
-This is not embedding-level integration.
+- **Global ranking**: forwarded to scanpy's per-batch HVG merge
+  (`highly_variable_nbatches` + median rank).
+- **Track A pruning**: scores Moran's I per batch, combines via
+  `max(Stouffer Z, max Z)`, and calibrates against per-batch permuted decoy
+  genes so donor-restricted cell types are preserved while multi-batch noise
+  does not accumulate.
+- **Track B coverage**: matches clusters across batches by marker overlap or
+  HVG-centroid correlation; requires passing in both batches when `n_batches == 2`
+  and in ≥50% of matched batches when `n_batches >= 3`; preserves 1-batch-only
+  clusters and flags them with `single_batch_only=True` in
+  `adata.uns["scfair"]["coverage"]["cluster_summary"]`.
+
+This is not embedding-level integration (Harmony / scVI / BBKNN).
 
 ## Mitochondrial and ribosomal genes
 
-Left in the list by default (`filter_mito` / `filter_ribo` are
-`False`). Turn them on to drop matching symbols and refill from the
-global ranking. Forced `marker_genes` are never removed.
+- **Track B (`highly_variable_coverage`)** excludes mitochondrial and ribosomal
+  structural proteins from newly added markers by default
+  (`filter_mito=True, filter_ribo=True` in `select_coverage_genes` and auto
+  Track B).
+- **Track A (`highly_variable`)** leaves them in the global ranking by default
+  (`HVGOptions.filter_mito=False, filter_ribo=False`). Set them to `True` to
+  filter Track A before pruning. Forced `marker_genes` are never removed.
 
 Naming is inferred from `var_names` (Ensembl `ENSG` / `ENSMUSG`, mito
-`MT-` vs `mt-`, ribo casing). Structural proteins match `RPL*` / `RPS*`
-/ `Rpl*` / `Rps*`, not kinases such as `RPS6KA*`. Inference is stored
-in `uns["scfair"]["hvg"]["gene_nomenclature"]`. Other species may come
-back as `unknown`.
+`MT-` vs `mt-`, ribo casing). Structural proteins match `RPL*` / `RPS*` /
+`Rpl*` / `Rps*`, not kinases such as `RPS6KA*`.
 
 ```python
 from scfair.pp import HVGOptions
@@ -112,19 +135,13 @@ scf.pp.highly_variable_genes(
     adata,
     options=HVGOptions(filter_mito=True, filter_ribo=True),
 )
-# force the naming rules:
-scf.pp.highly_variable_genes(
-    adata,
-    options=HVGOptions(
-        filter_mito=True, filter_ribo=True, gene_nomenclature="mouse"
-    ),
-)
 ```
 
 ## Forced markers
 
 With `marker_genes` given, `marker_mode` defaults to `"force"`.
-`marker_extra=True` (default) adds them on top of the selected list.
+`marker_extra=True` (default) adds them on top of the selected list (both
+Track A and Track B).
 
 ```python
 scf.pp.highly_variable_genes(adata, marker_genes=["CD3D", "CD8A"])
@@ -137,33 +154,28 @@ h = adata.uns["scfair"]["hvg"]
 h["n_marker_genes"], h["n_marker_genes_already_selected"]
 ```
 
-`options=HVGOptions(marker_extra=False)` folds markers into the
-`n_top_genes` budget and may displace the lowest-ranked selected genes.
+`options=HVGOptions(marker_extra=False)` folds markers into the `n_top_genes`
+budget and may displace the lowest-ranked selected genes.
 
 ## `seurat_v3` failed / fell back to `seurat`
 
-The default flavor needs `scikit-misc`. Install it, or set `strict=True`
-to raise. Tiny gene panels can also trigger a fallback before loess
-crashes.
+The default flavor needs `scikit-misc`. Install it, or set `strict=True` to
+raise. Tiny gene panels can also trigger a fallback before loess crashes.
 
 ## `inplace=False` and `subset=True`
 
-`inplace=False` returns a DataFrame, so `subset=True` has nowhere to
-land and is ignored (a warning is emitted). Use `inplace=True, subset=True`,
-or apply `var["highly_variable"]` yourself.
+`inplace=False` returns a DataFrame, so `subset=True` has nowhere to land and
+is ignored (a warning is emitted). When `subset=True` is used with dual-track
+coverage, scFair warns that genes added only to `highly_variable_coverage`
+will be dropped by subsetting to `highly_variable`.
 
-## `"auto"` selected almost every gene
+## How fast is the default dual-track mode?
 
-On small matrices the structure estimator can hit the ceiling. Pass a
-fixed `n_top_genes=2000`. Check `uns["scfair"]["hvg"]["auto_n"]` for
-the rule branch.
-
-## Why is the default slower than scanpy?
-
-`n_top_genes="auto"` builds multi-seed HVG → PCA → neighbors → density
-graphs. That is often 10–150× one scanpy HVG pass. Progress prints on
-stderr for auto once `n_obs >= 1000`. Pass a fixed int when the length
-is already locked.
+Default `balance_method="auto"` runs **one** lightweight PCA + kNN + Leiden
+pass (typically ~1–5 seconds on 5k–15k cells), which is 4–10× faster than the
+legacy multi-seed `n_top_genes="structure"` estimator. If you only need pure
+global `top-k` without pruning or Track B, pass
+`n_top_genes=2000, balance_method="none"`.
 
 ## How many populations without a resolution sweep?
 
@@ -173,26 +185,9 @@ est = scf.pp.estimate_n_populations(adata)
 # est.n_populations, est.confidence
 ```
 
-Needs a neighbor graph, or pass `embedding=`. On well-separated data it
-tracks the true count up to about **20 populations**. Many tiny groups
-(30 types × tens of cells) can be under-counted. The return object
-answers *how many*, not *which cell goes where*. Stored under
+Needs a neighbor graph, or pass `embedding=`. On well-separated data it tracks
+the true count up to about **20 populations**. Stored under
 `uns["scfair"]["granularity"]`.
-
-## GiniClust, CellSIUS, mixHVG
-
-GiniClust / CellSIUS hunt rare-subpopulation markers (Gini or
-per-cluster tests). Default scFair only extends the same global HVG
-ranking by a short tail. If a rare type is still unresolved, pass its
-markers with `marker_genes`.
-
-mixHVG mixes *method* rankings. scFair keeps one ranking.
-
-## Is auto always better than 2000?
-
-No. On many datasets it lands near 2,000. On some benchmark datasets a
-hand-tuned `k` still performs better by ARI. For a manuscript, pass
-`n_top_genes=` and report that number.
 
 ## Version and citation
 
@@ -201,7 +196,7 @@ import scfair as scf
 print(scf.__version__)
 ```
 
-Pin it, for example `scfair==1.0.0`. Cite the
+Pin it, for example `scfair==1.0.0rc1`. Cite the
 [preprint](https://www.biorxiv.org/content/10.64898/2026.08.08.743679v1)
 (doi:[10.64898/2026.08.08.743679](https://doi.org/10.64898/2026.08.08.743679))
 and the software record

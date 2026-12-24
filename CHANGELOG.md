@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [1.0.0] - 2026-12-24
+## [1.0.0rc1] - 2026-12-24
 
 ### Added
 
@@ -10,9 +10,10 @@ All notable changes to this project are documented in this file.
   `scf.pp.highly_variable_genes(adata)` now runs a single lightweight PCA+kNN
   pass to produce two complementary masks:
   - **Track A (`adata.var["highly_variable"]`)**: conservatively prunes
-    unstructured white-noise HVGs (`Moran Z < 2.0`, capped at 30% pruned,
-    floor 1000) when `n_top_genes="auto"`, and strictly preserves the exact
-    requested count when `n_top_genes` is a fixed integer.
+    unstructured white-noise HVGs using empirical decoy-null calibrated
+    Moran's I Z-scores (`effective_min_z = max(2.0, null_q95)`, capped at
+    30% pruned, floor 1000) when `n_top_genes="auto"`, and strictly preserves
+    the exact requested count when `n_top_genes` is a fixed integer.
   - **Track B (`adata.var["highly_variable_coverage"]` +
     `highly_variable_coverage_added`)**: reuses the same graph to build a
     fair marker-coverage superset using water-filling max-min quotas,
@@ -32,7 +33,9 @@ All notable changes to this project are documented in this file.
     both batches (2/2) when `n_batches == 2`, and requires ≥50% of matched
     batches when `n_batches >= 3`.
   - Batch-aware pruning combines per-batch Z-scores with `max(Stouffer Z, max Z)`
-    so donor-restricted populations are not over-pruned.
+    and calibrates the cutoff against per-batch permuted decoy genes
+    (`empirical_null_q95`) so donor-restricted populations are preserved while
+    noise does not accumulate with batch count.
 - **HDF5-safe audit table**: `uns["scfair"]["coverage"]["cluster_summary"]`
   stores per-cluster coverage as a `DataFrame` instead of a dict keyed by
   cluster names, preventing `write_h5ad` errors when labels contain `'/'`.

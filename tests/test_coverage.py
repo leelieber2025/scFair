@@ -560,3 +560,48 @@ def test_filter_mito_ribo_runs_before_prune_no_refill_of_noise():
     # Final selected count must equal pruned kept count (no post-prune noise refill!)
     assert len(selected) == pinfo["n_kept"]
 
+
+def test_empirical_decoy_null_controls_multibatch_noise():
+    """Decoy-null calibration raises effective_min_z with batch count so multi-batch noise stays low."""
+    rng = np.random.default_rng(77)
+    n_batches, n_clusters, cells_per, n_genes = 8, 4, 35, 600
+    n_obs = n_batches * n_clusters * cells_per
+    # Realistic sparse background + strong cluster markers so PCA reflects clusters, not pure noise
+    X = rng.poisson(0.05, size=(n_obs, n_genes)).astype(np.float32)
+    batches = []
+    row = 0
+    for b in range(n_batches):
+        for c in range(n_clusters):
+            r0, r1 = row, row + cells_per
+            X[r0:r1, c * 40 : (c + 1) * 40] = rng.poisson(6.0, size=(cells_per, 40))
+            batches.extend([f"b{b}"] * cells_per)
+            row = r1
+    # Log-normalized directly (no library-size confounding) with 160 real markers + 100 noise genes
+    adata = ad.AnnData(
+        X=sp.csr_matrix(np.log1p(X)),
+        obs=pd.DataFrame({"batch": batches}, index=[f"c{i}" for i in range(n_obs)]),
+        var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)]),
+    )
+    base = [f"g{j}" for j in range(160)] + [f"g{j}" for j in range(200, 300)]
+    from scfair.pp._coverage import _build_graph_context, _prune_from_context
+
+    ctx = _build_graph_context(adata, base, batch_key="batch", random_state=0)
+
+    kept_fix, info_fix = _prune_from_context(
+        adata, base, ctx, min_z=2.0, min_genes=50, calibrate_null=False, random_state=0
+    )
+    kept_cal, info_cal = _prune_from_context(
+        adata, base, ctx, min_z=2.0, min_genes=50, calibrate_null=True, random_state=0
+    )
+    noise_set = {f"g{j}" for j in range(200, 300)}
+    real_set = {f"g{j}" for j in range(160)}
+    noise_fix = len(set(kept_fix) & noise_set)
+    noise_cal = len(set(kept_cal) & noise_set)
+
+    assert info_cal["empirical_null_q95"] is not None
+    assert info_cal["effective_min_z"] > 2.0
+    assert noise_cal < noise_fix
+    assert noise_cal <= int(noise_fix * 0.70)
+    assert real_set.issubset(set(kept_cal))
+
+

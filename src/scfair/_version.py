@@ -9,7 +9,7 @@ from __future__ import annotations
 
 __all__ = ["__version__", "version", "version_tuple"]
 
-__version__ = "1.0.0"
+__version__ = "1.0.0rc1"
 version = __version__
 
 _parts: list[int | str] = []

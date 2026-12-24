@@ -1,31 +1,30 @@
 # Parameters
 
-Main arguments of {func}`scfair.pp.highly_variable_genes`. Signatures:
-{doc}`../api/index`.
+Main arguments of {func}`scfair.pp.highly_variable_genes` and
+{func}`scfair.pp.select_coverage_genes`. Signatures: {doc}`../api/index`.
 
-## Core arguments
+## Core arguments (`highly_variable_genes`)
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| `n_top_genes` | `"auto"` | Structure-aware base size. Pass an int to lock it. |
-| `flavor` | `"seurat_v3"` | Global ranking; same family as scanpy |
+| `n_top_genes` | `"auto"` | `"auto"` enables conservative decoy-calibrated noise pruning on Track A (from a 2000-gene base, capped at 30% pruned, floor 1000). Pass an `int` (e.g. `2000`) to lock Track A to that exact count. Pass `"structure"` for the legacy multi-seed 3D-density estimator. |
+| `flavor` | `"seurat_v3"` | Global ranking; same family as scanpy (`"seurat_v3"`, `"seurat_v3_paper"`, `"seurat"`, `"cell_ranger"`, `"pearson_residuals"`) |
 | `layer` | `None` | Counts layer. Default uses existing `layers["counts"]` or stages counts internally (`store_raw=True` writes `layers["counts"]`) |
-| `balance_method` | `"append"` | `"append"` (base + tail) or `"none"` (exact size) |
-| `mode` | `"auto"` | Size preset for auto / default budgets |
-| `marker_genes` / `marker_mode` | `None` | Optional forced markers |
+| `balance_method` | `"auto"` | `"auto"` (single-pass dual-track: Track A + Track B), `"none"` (exact global `top-k`), `"prune"` (explicit Moran-Z pruning), `"deficit"` (water-filling quota on Track A), or `"append"` (legacy same-rank `top-(k+m)` tail) |
+| `mode` | `"auto"` | Preset used only when `n_top_genes="structure"` (warns if passed with other modes) |
+| `marker_genes` / `marker_mode` | `None` | Optional forced markers (included in both Track A and Track B) |
 | `diagnose` | `True` | Tips in `uns`; does not change the gene list |
 | `strict` | `False` | Raise instead of falling back |
-| `progress` | `None` | Stage messages on stderr. `None` turns them on for auto once `n_obs >= 1000`, and for any call that is large (`n_obs >= 10_000` or `n_obs * n_vars >= 5e7`) |
-| `random_state` | `0` | Structure auto |
+| `progress` | `None` | Stage messages on stderr (`None` auto-enables on large runs) |
+| `random_state` | `0` | Seed for PCA/kNN/Leiden and decoy permutation null |
 | `inplace` | `True` | Write into `adata` |
-| `subset` | `False` | Subset genes after selection |
+| `subset` | `False` | Subset genes to `highly_variable` after selection (warns if Track B `highly_variable_coverage` genes would be dropped) |
 | `options` | `None` | An {class}`scfair.pp.HVGOptions` instance |
 
 ## `HVGOptions`
 
 Secondary knobs live here so the top-level signature stays short.
-Pass an instance, not a dict. Top-level kwargs such as `append_budget=200`
-are rejected.
+Pass an instance, not a dict.
 
 ```python
 from scfair.pp import HVGOptions
@@ -33,34 +32,54 @@ import scfair as scf
 
 scf.pp.highly_variable_genes(
     adata,
-    options=HVGOptions(append_budget=500),
+    options=HVGOptions(batch_key="batch", coverage_quota=50),
 )
 ```
 
-| Field | Role |
-|-------|------|
-| `append_budget` | Tail length after the frozen base. `None` → floor 200; on auto, may rise as `max(200, min(300, 200 + max(0, n_density_pops − 12) × 12))`. An explicit `0` or `N` is never overridden. |
-| `n_top_min` / `n_top_max` | Bounds for automatic `n_top_genes` |
-| `structure_n_seeds` | Multi-seed count (`None` → 3; `1` is faster and less stable) |
-| `store_raw` | Keep a full raw-count sidecar in `uns["scfair"]["raw_snapshot"]`. Default `False`. `True` = inline; `"ondisk"` needs `snapshot_path` |
-| `label_key` | Optional `obs` key for type-count detection in auto |
-| `batch_key` | `obs` column for scanpy's per-batch HVG merge on the global ranking |
-| `filter_mito` / `filter_ribo` | Default `False`. Set `True` to drop MT / ribosomal structural proteins and refill (markers are kept) |
-| `gene_nomenclature` | `None` → infer `human` / `mouse` / `mixed` / `unknown` from gene names |
+### Track A pruning & Track B coverage options
+
+| Field | Default | Role |
+|-------|---------|------|
+| `prune_min_z` | `None` | Minimum Moran's I Z-score floor for `"auto"` (`2.0`) and `"prune"` (`3.0`). Effective threshold is `max(prune_min_z, empirical_null_q95)` from permuted decoy genes. |
+| `prune_min_genes` | `None` | Minimum Track A genes retained after pruning (`"auto"`: `1000`, `"prune"`: `500`). |
+| `coverage` | `False` | Compute Track B (`highly_variable_coverage`) even when `balance_method` is `"none"`, `"prune"`, `"deficit"`, or `"append"` (always on under `"auto"`). |
+| `coverage_method` | `"deficit"` | Track B allocation rule: `"deficit"` (water-filling max-min quota), `"strict"` (top-`quota` per cluster), or `"round_robin"`. |
+| `coverage_contrast` | `"rest"` | Track B marker contrast: `"rest"`, `"nearest"` (nearest sister cluster on the kNN graph), or `"both"`. |
+| `coverage_quota` | `35` | Target number of specific markers per cluster in Track B (from a pool of 50). |
+| `coverage_max_added` | `500` | Maximum Track B genes added beyond Track A (`None` for uncapped). |
+
+### Batch, filtering, and general options
+
+| Field | Default | Role |
+|-------|---------|------|
+| `batch_key` | `None` | `obs` column for scanpy per-batch HVG merge, per-batch decoy-calibrated pruning (`max(Stouffer Z, max Z)`), and cross-batch matched coverage consistency. |
+| `filter_mito` / `filter_ribo` | `False` | Drop MT / ribosomal structural proteins from Track A before pruning (Track B always excludes mito/ribo from newly added markers by default). |
+| `gene_nomenclature` | `None` | `None` → infer `human` / `mouse` / `mixed` / `unknown` from gene names. |
+| `marker_extra` | `True` | Add forced `marker_genes` on top of the selected count (`False` folds them into `n_top_genes`). |
+| `store_raw` | `False` | Keep a full raw-count sidecar in `uns["scfair"]["raw_snapshot"]` (`True` = inline; `"ondisk"` needs `snapshot_path`). |
+| `deficit_*` | `25 / 50 / ...` | Thresholds for `balance_method="deficit"` (`deficit_quota`, `deficit_pool`, `deficit_min_logfc`, `deficit_max_padj`, `deficit_min_in_pct`, `deficit_min_pct_diff`, `deficit_max_out_pct`, `deficit_min_cells`, `deficit_max_added`). |
+| `append_budget` | `None` | Tail length used **only** when `balance_method="append"` (warns if set under `"auto"` or `"none"`). |
+| `n_top_min` / `n_top_max` / `structure_n_seeds` / `label_key` | `500 / 5000 / None / None` | Controls for legacy `n_top_genes="structure"` mode. |
 
 ### `batch_key`
 
-Forwarded to `scanpy.pp.highly_variable_genes`. scFair reuses that merge
-order for `"append"` (run at `k+m` to match `top-(k+m)`) and `"none"`.
-With `n_top_genes="auto"`, structure is estimated per batch and aggregated
-by median; if batches represent distinct tissues or conditions with
-non-overlapping cell types, pass a fixed `n_top_genes` to avoid
-underestimating total diversity. This is not Harmony / scVI / BBKNN.
+Forwarded to `scanpy.pp.highly_variable_genes` for global ranking, and also
+used by scFair's dual-track engine:
+
+- **Track A pruning**: computes Moran's I Z-scores per batch, combines them via
+  `max(Stouffer Z, max Z)`, and calibrates the threshold against per-batch
+  permuted decoy genes so donor-restricted cell types are preserved without
+  letting noise accumulate as batch count grows.
+- **Track B coverage**: matches clusters across batches by marker overlap or
+  HVG-centroid correlation; requires passing in both batches for 2-batch
+  clusters and ≥50% of matched batches for ≥3-batch clusters; preserves
+  1-batch-only clusters with `single_batch_only=True` in `cluster_summary`.
+
+This is not embedding-level integration (Harmony / scVI / BBKNN).
 
 ```python
 scf.pp.highly_variable_genes(
     adata,
-    n_top_genes=2000,
     options=HVGOptions(batch_key="batch"),
 )
 ```
@@ -75,22 +94,34 @@ With markers given, `marker_mode` defaults to `"force"`:
 scf.pp.highly_variable_genes(adata, marker_genes=["CD3D", "CD8A"])
 ```
 
-Forced markers are added on top of `n_top_genes` (`marker_extra=True`).
-`marker_mode="none"` leaves the list alone and records how many
-candidates were already selected. See {doc}`../faq`.
+Forced markers are added to both Track A and Track B (`marker_extra=True`).
+`marker_mode="none"` leaves the list alone and records how many candidates
+were already selected. See {doc}`../faq`.
 
 ## Recipes
 
 ```python
+# Default single-pass dual-track (Track A + Track B)
 scf.pp.highly_variable_genes(adata)
 
+# Fixed Track A = 2000 genes + Track B coverage
 scf.pp.highly_variable_genes(adata, n_top_genes=2000)
 
+# Pure global top-2000 (no pruning, no coverage)
 scf.pp.highly_variable_genes(adata, n_top_genes=2000, balance_method="none")
 
-scf.pp.highly_variable_genes(adata, options=HVGOptions(append_budget=500))
+# Higher Track B marker quota + batch awareness
+scf.pp.highly_variable_genes(
+    adata,
+    options=HVGOptions(batch_key="batch", coverage_quota=50),
+)
 
-scf.pp.highly_variable_genes(adata, options=HVGOptions(batch_key="batch"))
-
-scf.pp.highly_variable_genes(adata, marker_genes=["CD3D", "CD8A"])
+# Standalone Track B on your own clusters
+scf.pp.select_coverage_genes(
+    adata,
+    groupby="leiden",
+    batch_key="batch",
+    contrast="both",
+    min_markers_per_cluster=35,
+)
 ```

@@ -22,7 +22,7 @@ backbone for PCA and clustering, but suffer from two practical issues:
 1. Rank all genes globally (`flavor="seurat_v3"`, or per-batch merge when `batch_key` is set).
 2. Build **one** lightweight PCA + kNN graph on the base candidate set (or per-batch graphs when `batch_key` is set).
 3. **Track A (`highly_variable`)**:
-   - When `n_top_genes="auto"`: compute analytical Cliff-Ord Moran's I permutation-null Z-scores on the kNN graph and conservatively prune pure white-noise HVGs (`Z < 2.0`, capped at 30% pruned, floor 1000). With `batch_key`, combines per-batch Z-scores using `max(Stouffer Z, max Z)` so donor-restricted cell types are preserved.
+   - When `n_top_genes="auto"`: compute analytical Cliff-Ord Moran's I permutation-null Z-scores on the kNN graph, calibrate the threshold against up to 200 permuted decoy genes (`effective_min_z = max(min_z, empirical_null_q95)`), and conservatively prune pure white-noise HVGs (capped at 30% pruned, floor 1000). With `batch_key`, combines per-batch Z-scores using `max(Stouffer Z, max Z)` for both real genes and per-batch decoys so donor-restricted cell types are preserved without multi-batch threshold loosening.
    - When `n_top_genes` is a fixed integer (e.g. `2000`): Track A strictly keeps the exact requested count (no pruning).
 4. **Track B (`highly_variable_coverage`)**:
    - Reuses the exact same kNN graph to run Leiden and 1-vs-rest Wilcoxon marker scoring with detection-rate specificity gates (`in_pct >= 20%`, `in_pct - out_pct >= 10%`, `out_pct <= 50%`), mitochondrial/ribosomal exclusion, and water-filling max-min quota selection.

@@ -21,8 +21,8 @@ identifiers:
     value: 10.64898/2026.08.08.743679
     description: bioRxiv preprint.
 license: Apache-2.0
-version: 1.0.0
-date-released: "2026-12-21"
+version: 1.0.0rc1
+date-released: "2026-12-24"
 keywords:
   - single-cell
   - RNA-seq

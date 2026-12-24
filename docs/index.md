@@ -11,33 +11,44 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21761251.svg)](https://doi.org/10.5281/zenodo.21761251)
 [![bioRxiv](https://img.shields.io/badge/bioRxiv-preprint-b31b1b)](https://www.biorxiv.org/content/10.64898/2026.08.08.743679v1)
 
-scFair selects highly variable genes for scRNA-seq. The default call
-estimates a base list size from multi-seed density structure, then keeps
-that global top-`k` and appends a short same-rank tail.
+scFair selects highly variable genes for scRNA-seq using a **single-pass
+dual-track architecture**:
+
+- **Track A (`adata.var["highly_variable"]`)**: a clean variance spectrum for
+  PCA, neighbors, Leiden, and UMAP (conservatively pruning unstructured
+  white-noise HVGs when `n_top_genes="auto"`, or strictly preserving the exact
+  count when `n_top_genes` is an integer).
+- **Track B (`adata.var["highly_variable_coverage"]`)**: a fair marker-coverage
+  superset targeting specific markers across every discovered subpopulation
+  (for subsetting, annotation, scVI, reference mapping, or gene panels).
 
 ```python
 import scfair as scf
 
-scf.pp.highly_variable_genes(adata)  # writes adata.var["highly_variable"]
+scf.pp.highly_variable_genes(adata)
+# Writes both:
+#   adata.var["highly_variable"]          (Track A: PCA & clustering)
+#   adata.var["highly_variable_coverage"] (Track B: fair marker coverage)
 ```
 
 Raw integer counts belong in `.X` or `layers["counts"]`. Leave the gene
-axis intact; `sc.tl.pca` reads the HVG mask.
+axis intact; `sc.tl.pca` reads `var["highly_variable"]`.
 
 | If you need | Pass |
 |-------------|------|
-| A protocol-fixed length | `n_top_genes=2000` |
-| Exact top-`k` (scanpy-sized) | `n_top_genes=2000, balance_method="none"` |
+| Protocol-fixed Track A length + Track B coverage | `n_top_genes=2000` |
+| Pure global `top-k` (no pruning, no coverage) | `n_top_genes=2000, balance_method="none"` |
+| Standalone Track B after your own clustering | {func}`scfair.pp.select_coverage_genes` |
 | A label-free population count | {func}`scfair.pp.estimate_n_populations` after `sc.pp.neighbors` |
 
-Auto builds extra neighbor graphs, so it is slower than a fixed `k`.
-Read {doc}`user_guide/method` for the estimator and the append rule.
+Read {doc}`user_guide/method` for the dual-track design, empirical decoy-null
+pruning, and water-filling marker coverage.
 
 | Page | Contents |
 |------|----------|
 | {doc}`installation` · {doc}`quickstart` | Install and a first call |
 | {doc}`tutorials/pbmc3k_first_analysis` | PBMC 3k: QC → HVG → Leiden / UMAP |
-| {doc}`tutorials/pbmc10k_hvg_compare` | PBMC 10k: top-2000 vs top-2000 + append |
+| {doc}`tutorials/pbmc10k_hvg_compare` | PBMC 10k: top-2000 vs scFair 1.0 dual-track |
 | {doc}`user_guide/index` | Method, parameters, outputs |
 | {doc}`api/index` | Signatures |
 | {doc}`faq` | Troubleshooting |
