@@ -2,9 +2,9 @@
 
 Public API
 ----------
-- :func:`highly_variable_genes` — Track A: geometry-aware HVG selection for PCA/clustering.
-- :func:`select_coverage_genes` — Track B: fair per-cluster marker-coverage superset mask.
-- :class:`HVGOptions` — secondary knobs (bounds, filters, deficit/coverage, store_raw, …).
+- :func:`highly_variable_genes` — unified geometry-aware HVG selection with gated fair marker coverage.
+- :func:`select_coverage_genes` — standalone fair per-cluster marker-coverage superset mask.
+- :class:`HVGOptions` — secondary knobs (bounds, filters, coverage/deficit/prune, store_raw, …).
 - :func:`diagnose_from_labels` — pre-call imbalance tips from known labels.
 - :func:`estimate_n_populations` — label-free density population count.
 - :func:`restore_raw_counts` — restore counts after ``store_raw=True`` / subset.

@@ -7,8 +7,8 @@
 | `highly_variable` | Unified HVG mask (autonomous base `k` + gated fair markers; used by `sc.tl.pca`, neighbors, Leiden, UMAP, and `subset=True`) |
 | `highly_variable_coverage` | Optional separate coverage mask (written only when `HVGOptions(coverage=True)` or `select_coverage_genes` is called) |
 | `highly_variable_coverage_added` | Optional boolean mask of genes added by `select_coverage_genes` / `coverage=True` |
-| `highly_variable_rank` | Rank among Track A selected genes; **NaN** if not selected |
-| `scfair_score` | Score used for global ranking (`uns["scfair"]["hvg"]["scfair_score_note"]` names the statistic, e.g. `variances_norm` for `seurat_v3`). Not a probability. |
+| `highly_variable_rank` | Rank among selected genes; **NaN** if not selected |
+| `scfair_score` | Score used for global ranking (`uns["scfair"]["hvg"]["scfair_score_note"]` describes the global ranking score). Not a probability. |
 
 Scanpy flavor columns (for example `variances_norm`) may also be present.
 
@@ -18,17 +18,18 @@ Written on every successful call:
 
 ```python
 h = adata.uns["scfair"]["hvg"]
-h["n_top_genes_used"]          # Track A base k
-h["n_highly_variable_final"]   # |Track A|
-h.get("auto_message")          # One-line summary of Track A + Track B
-h.get("prune")                 # Pruning stats (n_pruned, effective_min_z, empirical_null_q95)
+h["n_top_genes_used"]          # Base k (autonomous structure k or fixed int)
+h["n_highly_variable_final"]   # Final |highly_variable|
+h.get("auto_message")          # One-line summary of base k + fair marker coverage
+h.get("auto_n")                # Structure estimation details (when n_top_genes="auto")
+h.get("prune")                 # Pruning stats when balance_method="prune" (None under "auto")
 h.get("diagnosis")
 
 cov = adata.uns["scfair"]["coverage"]
-cov["n_added"]                 # Genes added by Track B beyond Track A
-cov["n_total"]                 # |Track B|
-cov["min_coverage_before"]     # Worst-cluster marker coverage before Track B
-cov["min_coverage_after"]      # Worst-cluster marker coverage after Track B
+cov["n_added"]                 # Specific markers added beyond base k
+cov["n_total"]                 # Final mask size (|highly_variable| under "auto")
+cov["min_coverage_before"]     # Worst-cluster marker coverage before augmentation
+cov["min_coverage_after"]      # Worst-cluster marker coverage after augmentation
 cov["cluster_summary"]         # HDF5-safe DataFrame: per-cluster coverage & single_batch_only flag
 ```
 
@@ -59,6 +60,6 @@ universe.
 
 | Function | Effect |
 |----------|--------|
-| {func}`scfair.pp.select_coverage_genes` | Builds or refines Track B (`highly_variable_coverage`) on top of any base HVG mask and writes `uns["scfair"]["coverage"]`. |
+| {func}`scfair.pp.select_coverage_genes` | Builds or refines a standalone coverage mask (`highly_variable_coverage`) on top of any base HVG mask and writes `uns["scfair"]["coverage"]`. |
 | {func}`scfair.pp.diagnose_from_labels` | Returns an imbalance report. Does not write to `adata`. |
 | {func}`scfair.pp.estimate_n_populations` | Returns a `GranularityEstimate` and stores it under `uns["scfair"]["granularity"]` (override with `key_added=`). |

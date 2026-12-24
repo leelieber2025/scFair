@@ -45,7 +45,7 @@ marker coverage.
 |------|----------|
 | {doc}`installation` · {doc}`quickstart` | Install and a first call |
 | {doc}`tutorials/pbmc3k_first_analysis` | PBMC 3k: QC → HVG → Leiden / UMAP |
-| {doc}`tutorials/pbmc10k_hvg_compare` | PBMC 10k: top-2000 vs scFair 1.0 dual-track |
+| {doc}`tutorials/pbmc10k_hvg_compare` | PBMC 10k: top-2000 vs scFair 1.0.1 unified default |
 | {doc}`user_guide/index` | Method, parameters, outputs |
 | {doc}`api/index` | Signatures |
 | {doc}`faq` | Troubleshooting |

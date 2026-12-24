@@ -1,23 +1,31 @@
-"""Highly variable gene selection: geometry-aware auto-``n`` + dual-track fairness.
+"""Highly variable gene selection: geometry-aware auto-``n`` + gated fair marker coverage.
 
-Public entry points: :func:`highly_variable_genes` (Track A) and
-:func:`~scfair.pp.select_coverage_genes` (Track B).
+Public entry points: :func:`highly_variable_genes` (unified single-mask
+default) and :func:`~scfair.pp.select_coverage_genes` (standalone coverage
+mask).
 
 1. **How many genes (``n``)?** Default ``n_top_genes="auto"`` estimates a base
-   size ``k`` from multi-seed density structure. Pass a fixed int when the
-   protocol already locks ``n``.
+   size ``k`` from multi-seed 3D density structure. Pass a fixed int (e.g.
+   ``2000``) when the protocol already locks ``k``.
 2. **Cutoff & subpopulation fairness.** Global variance-stabilizing rankings
    (such as ``seurat_v3``) can miss markers distinguishing closely related
    sister subpopulations or lineage-shared genes. ``balance_method`` offers:
 
-   - ``"append"`` (default): keeps global top-``k`` and adds a short same-rank
-     tail (``top-(k+m)``).
-   - ``"deficit"``: per-cluster minimum marker quota ("top up only deprived
-     clusters until each has at least ``deficit_quota`` specific markers").
+   - ``"auto"`` (default): unified single-mask selection — keeps global
+     top-``k`` and adds up to ``200`` specificity-gated, mito/ribo-free,
+     cross-batch-matched markers via ``round_robin`` directly into
+     ``adata.var["highly_variable"]``.
    - ``"none"``: pure global top-``k``.
+   - ``"deficit"``: water-filling per-cluster minimum marker quota ("top up
+     only deprived clusters until each has at least ``deficit_quota`` specific
+     markers").
+   - ``"prune"``: decoy-calibrated Moran's I Z-score noise pruning.
+   - ``"append"``: keeps global top-``k`` and adds a short same-rank tail
+     (``top-(k+m)``).
 
-   For full marker coverage without altering the PCA gene set, use Track B
-   (:func:`~scfair.pp.select_coverage_genes` or ``HVGOptions(coverage=True)``).
+   To build a separate coverage mask (``adata.var["highly_variable_coverage"]``)
+   after your own clustering or alongside a non-``"auto"`` mode, use
+   :func:`~scfair.pp.select_coverage_genes` or ``HVGOptions(coverage=True)``.
 """
 
 from __future__ import annotations
@@ -156,7 +164,7 @@ def highly_variable_genes(
     options: HVGOptions | None = None,
     **legacy_kwargs: Any,
 ) -> pd.DataFrame | None:
-    """Select highly variable genes (structure auto-``n`` + cutoff append).
+    """Select highly variable genes (geometry-aware auto-``n`` + gated fair marker coverage).
 
     Parameters
     ----------
@@ -166,7 +174,7 @@ def highly_variable_genes(
         ``layer=``); ``seurat`` and ``cell_ranger`` expect log-transformed data.
     n_top_genes
         ``"auto"`` / ``"structure"`` (**default**): structure-aware base size
-        from multi-seed density features. Pass a fixed int (e.g. ``2000``)
+        from multi-seed 3D density features. Pass a fixed int (e.g. ``2000``)
         when the protocol is locked. Booleans are rejected. Auto is multi-seed
         and slower than a fixed ``k``.
     flavor
@@ -174,19 +182,20 @@ def highly_variable_genes(
         counts: ``seurat_v3``, ``seurat_v3_paper``, ``pearson_residuals``;
         log: ``seurat``, ``cell_ranger``.
     balance_method
-        ``"auto"`` (**default**): zero-config dual-track mode sharing a single
-        lightweight PCA + kNN graph — conservatively prunes unstructured white-noise
-        HVGs (``Moran Z < 2.0``, max 30% dropped) for Track A
-        (``adata.var["highly_variable"]``) AND simultaneously computes the
-        mito/ribo-free fair marker-coverage superset for Track B
-        (``adata.var["highly_variable_coverage"]``).
-        ``"prune"``: drop unstructured white-noise HVGs from top-``k`` using
-        analytical kNN Moran's I permutation-null Z-scores (``Z < prune_min_z``).
+        ``"auto"`` (**default**): unified single-mask fair selection — keeps
+        global top-``k`` and adds up to ``coverage_max_added`` (default ``200``)
+        specificity-gated, mito/ribo-free, cross-batch-matched markers via
+        ``coverage_method`` (default ``"round_robin"``) directly into
+        ``adata.var["highly_variable"]``, recording the per-cluster audit table
+        in ``adata.uns["scfair"]["coverage"]["cluster_summary"]``.
+        ``"none"``: top-``k`` only (scanpy-like exact list size).
         ``"deficit"``: water-filling per-cluster minimum marker quota (configured
         via ``HVGOptions.deficit_*``).
+        ``"prune"``: drop unstructured white-noise HVGs from top-``k`` using
+        analytical kNN Moran's I permutation-null Z-scores calibrated against
+        permuted decoy genes (``Z < max(prune_min_z, empirical_null_q95)``).
         ``"append"``: keep global top-``k`` and add the next ``append_budget``
         genes from the same ranking (``top-(k+m)``).
-        ``"none"``: top-``k`` only (scanpy-like fixed list size).
     mode
         ``"auto"`` / ``"compact"`` / ``"balanced"`` / ``"fine"`` — steers
         auto-``k`` floors and default append budget when not set explicitly.

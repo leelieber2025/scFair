@@ -139,7 +139,7 @@ If you use scFair in published work, please cite the preprint:
 ```
 
 For the software record, cite the [Zenodo DOI](https://doi.org/10.5281/zenodo.21761251).
-Pin the package version used in the analysis, for example `scfair==1.0.0`.
+Pin the package version used in the analysis, for example `scfair==1.0.1`.
 See `CITATION.cff`.
 
 ## License

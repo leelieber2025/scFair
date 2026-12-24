@@ -80,9 +80,9 @@ class HVGOptions:
     deficit_min_cells: int = 10
     deficit_max_added: int | None = 500
 
-    # Unstructured noise pruning settings for ``balance_method="prune"`` / ``"auto"``:
+    # Unstructured noise pruning settings for ``balance_method="prune"``:
     # drop HVGs whose kNN Moran's I permutation-null Z-score < ``prune_min_z``.
-    # ``None`` uses mode defaults (auto: Z=2.0, min_genes=1000; prune: Z=3.0, min_genes=500).
+    # ``None`` uses mode defaults (Z=3.0, min_genes=500).
     prune_min_z: float | None = None
     prune_min_genes: int | None = None
 

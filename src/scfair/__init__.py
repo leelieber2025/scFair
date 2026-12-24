@@ -1,27 +1,30 @@
-"""scFair: dual-track geometry-aware HVG selection and fair marker coverage.
+"""scFair: geometry-aware HVG selection and fair marker coverage.
 
 Public API:
 
-1. **Track A — PCA / clustering HVGs** (:func:`~scfair.pp.highly_variable_genes`):
+1. **Unified fair HVG selection** (:func:`~scfair.pp.highly_variable_genes`):
    ``n_top_genes="auto"`` estimates a geometry-aware base size ``k`` from
-   multi-seed 3D density structure. ``balance_method`` supports ``"append"``
-   (same-rank ``top-(k+m)``), ``"deficit"`` (per-cluster minimum marker quota,
-   topping up only under-represented clusters), and ``"none"`` (pure ``top-k``).
-2. **Track B — Fair marker coverage** (:func:`~scfair.pp.select_coverage_genes`):
-   builds a superset mask (``adata.var["highly_variable_coverage"]``) ensuring
-   every discovered subpopulation retains at least ``N`` specific markers —
-   for gene subsetting, reference mapping, scVI, or targeted gene panels —
-   without distorting the PCA mask.
+   multi-seed 3D density structure, and ``balance_method="auto"`` (default)
+   augments that base list with up to ``200`` specificity-gated, mito/ribo-free,
+   cross-batch-matched markers via ``round_robin`` directly into
+   ``adata.var["highly_variable"]``. Explicit modes ``"none"`` (pure ``top-k``),
+   ``"deficit"`` (water-filling per-cluster quota), ``"prune"`` (decoy-calibrated
+   Moran-Z noise pruning), and ``"append"`` (same-rank ``top-(k+m)``) remain
+   available.
+2. **Standalone fair marker coverage** (:func:`~scfair.pp.select_coverage_genes`):
+   builds a separate superset mask (``adata.var["highly_variable_coverage"]``)
+   ensuring every discovered or user-supplied subpopulation retains at least
+   ``N`` specific markers — for gene subsetting, reference mapping, scVI, or
+   targeted gene panels.
 3. **Population count** (:func:`~scfair.pp.estimate_n_populations`): reads a 3D
    density field after ``sc.pp.neighbors``.
 
 Usage::
 
     import scfair as scf
-    scf.pp.highly_variable_genes(adata)  # Track A: adata.var["highly_variable"]
-    scf.pp.select_coverage_genes(adata)  # Track B: adata.var["highly_variable_coverage"]
-    # Or Track A with per-cluster deficit top-up:
-    # scf.pp.highly_variable_genes(adata, balance_method="deficit")
+    scf.pp.highly_variable_genes(adata)  # unified adata.var["highly_variable"]
+    # Optional standalone coverage mask on your own clustering:
+    # scf.pp.select_coverage_genes(adata, groupby="leiden")
 """
 
 from . import pp
