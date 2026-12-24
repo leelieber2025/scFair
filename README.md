@@ -102,7 +102,7 @@ print(est.n_populations, est.confidence)
 
 ## Status
 
-**1.0.0rc1.** Import as `import scfair as scf` and use names in
+**1.0.0.** Import as `import scfair as scf` and use names in
 `scfair.__all__` and `scf.pp`. See the
 [API reference](https://scfair.readthedocs.io/en/latest/api/index.html).
 
