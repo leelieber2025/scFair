@@ -180,12 +180,12 @@ def check_config(
     if method == "none":
         flags.append("balance_method_none")
         tips.append("balance_method='none': global HVG only (same idea as scanpy).")
-    elif method == "append":
+    elif method in ("append", "deficit"):
         pass
     else:
         flags.append("unknown_balance_method")
         tips.append(
-            f"balance_method={method!r} is not supported. Use 'append' (default) or 'none'."
+            f"balance_method={method!r} is not supported. Use 'append', 'deficit', or 'none'."
         )
 
     if log:

@@ -1,15 +1,23 @@
-"""Highly variable gene selection: structure-aware auto-``n`` + cutoff append.
+"""Highly variable gene selection: geometry-aware auto-``n`` + dual-track fairness.
 
-Public entry point: :func:`highly_variable_genes`.
+Public entry points: :func:`highly_variable_genes` (Track A) and
+:func:`~scfair.pp.select_coverage_genes` (Track B).
 
 1. **How many genes (``n``)?** Default ``n_top_genes="auto"`` estimates a base
    size ``k`` from multi-seed density structure. Pass a fixed int when the
    protocol already locks ``n``.
-2. **Hard top-``k`` cutoff.** Global HVG ranking is dominated by large
-   populations; genes useful for smaller types often sit just below top-``k``.
-   Default ``balance_method="append"`` keeps the global top-``k`` and adds a
-   short same-rank tail (``append_budget``). The set is ``top-(k+m)``.
-   Pass ``balance_method="none"`` (or ``append_budget=0``) for pure top-``k``.
+2. **Cutoff & subpopulation fairness.** Global variance-stabilizing rankings
+   (such as ``seurat_v3``) can miss markers distinguishing closely related
+   sister subpopulations or lineage-shared genes. ``balance_method`` offers:
+
+   - ``"append"`` (default): keeps global top-``k`` and adds a short same-rank
+     tail (``top-(k+m)``).
+   - ``"deficit"``: per-cluster minimum marker quota ("top up only deprived
+     clusters until each has at least ``deficit_quota`` specific markers").
+   - ``"none"``: pure global top-``k``.
+
+   For full marker coverage without altering the PCA gene set, use Track B
+   (:func:`~scfair.pp.select_coverage_genes` or ``HVGOptions(coverage=True)``).
 """
 
 from __future__ import annotations
@@ -44,10 +52,11 @@ _ALL_FLAVORS = _COUNTS_FLAVORS | _LOG_FLAVORS
 _BALANCE_ALIASES = {
     None: "append",
     "append": "append",
+    "deficit": "deficit",
     "none": "none",
 }
 
-BalanceMethod = Literal["append", "none"]
+BalanceMethod = Literal["append", "deficit", "none"]
 
 # Auto strategies accepted by the product entry point.
 _AUTO_STRATEGIES = frozenset({"auto", "structure"})
@@ -164,9 +173,11 @@ def highly_variable_genes(
         log: ``seurat``, ``cell_ranger``.
     balance_method
         ``"append"`` (default): keep global top-``k``, then add the next
-        ``append_budget`` genes from the **same** ranking (near-miss genes
-        kept). The set equals ``top-(k+m)``. ``"none"``: top-``k`` only
-        (scanpy-like fixed list size).
+        ``append_budget`` genes from the **same** ranking (``top-(k+m)``).
+        ``"deficit"``: per-cluster minimum marker quota — top up only clusters
+        whose specific markers are under-represented in top-``k`` (configured
+        via ``HVGOptions.deficit_*``).
+        ``"none"``: top-``k`` only (scanpy-like fixed list size).
     mode
         ``"auto"`` / ``"compact"`` / ``"balanced"`` / ``"fine"`` — steers
         auto-``k`` floors and default append budget when not set explicitly.
@@ -315,7 +326,7 @@ def highly_variable_genes(
     if balance_method not in _BALANCE_ALIASES:
         raise ValueError(
             f"Unknown balance_method={balance_method!r}. "
-            "Use 'append' (default same-rank cutoff tail) or 'none' (top-k only)."
+            "Use 'append' (same-rank cutoff tail), 'deficit' (per-cluster quota), or 'none' (top-k only)."
         )
     method = _BALANCE_ALIASES[balance_method]
 
@@ -535,6 +546,7 @@ def highly_variable_genes(
             )
 
         append_meta: dict[str, Any] | None = None
+        deficit_meta: dict[str, Any] | None = None
         n_top_base: int | None = None
         selected: list[str]
         selection_tag = "global"
@@ -699,6 +711,34 @@ def highly_variable_genes(
                 score_type = "global_variability_plus_append"
                 n_top_base = int(n_final)
                 n_top_for_markers = int(len(selected))
+            elif method == "deficit":
+                from ._coverage import _augment_deficit_genes
+
+                base_genes = _top_genes_from_scores(global_scores, n_final)
+                _progress(
+                    show,
+                    "auto: base list k=%d, checking per-cluster marker deficit (quota=%d)...",
+                    n_final,
+                    int(opt.deficit_quota),
+                )
+                selected, deficit_meta = _augment_deficit_genes(
+                    adata,
+                    base_genes,
+                    counts_layer=counts_layer,
+                    method="deficit",
+                    min_markers_per_cluster=int(opt.deficit_quota),
+                    pool_size=int(opt.deficit_pool),
+                    min_logfc=float(opt.deficit_min_logfc),
+                    max_padj=float(opt.deficit_max_padj),
+                    min_cluster_cells=int(opt.deficit_min_cells),
+                    max_added=opt.deficit_max_added,
+                    batch_key=batch_key,
+                    random_state=random_state,
+                )
+                selection_tag = "hvg_base_plus_cluster_deficit"
+                score_type = "global_variability_plus_deficit"
+                n_top_base = int(n_final)
+                n_top_for_markers = int(len(selected))
             else:
                 selected = _top_genes_from_scores(global_scores, n_final)
                 selection_tag = "global"
@@ -714,10 +754,15 @@ def highly_variable_genes(
                 "method_picks": {"structure": int(n_final)},
                 "structure": structure_detail,
                 "structure_n_seeds": n_seeds_struct,
-                "pool_realign": ("append_secondary_hvg" if method == "append" else "none"),
+                "pool_realign": (
+                    "append_secondary_hvg"
+                    if method == "append"
+                    else ("cluster_deficit_quota" if method == "deficit" else "none")
+                ),
                 "n_top_after_realign": int(len(selected)),
                 "append": append_meta if method == "append" else None,
                 "append_budget_info": append_budget_info,
+                "deficit": deficit_meta if method == "deficit" else None,
             }
             if structure_detail.get("fallback_reason"):
                 auto_meta["fallback_reason"] = structure_detail["fallback_reason"]
@@ -730,6 +775,34 @@ def highly_variable_genes(
                 )
                 selection_tag = "hvg_base_plus_secondary_append"
                 score_type = "global_variability_plus_append"
+                n_top_base = int(n_top_request)
+                n_top_for_markers = int(len(selected))
+            elif method == "deficit":
+                from ._coverage import _augment_deficit_genes
+
+                base_genes = _top_genes_from_scores(global_scores, n_top_request)
+                _progress(
+                    show,
+                    "fixed k=%d, checking per-cluster marker deficit (quota=%d)...",
+                    n_top_request,
+                    int(opt.deficit_quota),
+                )
+                selected, deficit_meta = _augment_deficit_genes(
+                    adata,
+                    base_genes,
+                    counts_layer=counts_layer,
+                    method="deficit",
+                    min_markers_per_cluster=int(opt.deficit_quota),
+                    pool_size=int(opt.deficit_pool),
+                    min_logfc=float(opt.deficit_min_logfc),
+                    max_padj=float(opt.deficit_max_padj),
+                    min_cluster_cells=int(opt.deficit_min_cells),
+                    max_added=opt.deficit_max_added,
+                    batch_key=batch_key,
+                    random_state=random_state,
+                )
+                selection_tag = "hvg_base_plus_cluster_deficit"
+                score_type = "global_variability_plus_deficit"
                 n_top_base = int(n_top_request)
                 n_top_for_markers = int(len(selected))
             else:
@@ -791,7 +864,7 @@ def highly_variable_genes(
             "n_top_genes_request": n_top_genes if not n_top_is_auto else str(n_top_genes),
             "n_top_genes_used": (
                 int(n_top_base)
-                if method == "append" and n_top_base is not None
+                if method in ("append", "deficit") and n_top_base is not None
                 else n_top_for_markers
             ),
             "n_top_min": int(n_top_min),
@@ -808,6 +881,7 @@ def highly_variable_genes(
             "append_budget_capped": bool(append_budget_capped) if method == "append" else None,
             "append_budget_info": append_budget_info if method == "append" else None,
             "append": append_meta if method == "append" else None,
+            "deficit": deficit_meta if method == "deficit" else None,
             "selection": selection_tag,
             "score_type": score_type,
             "scfair_score_note": (
@@ -911,6 +985,20 @@ def highly_variable_genes(
 
         if method == "none":
             _progress(show, "done: %d genes (global HVG, no clustering).", len(selected))
+        elif method == "deficit":
+            n_base = int(n_top_base) if n_top_base is not None else len(selected)
+            n_extra = (
+                int(deficit_meta["n_added"])
+                if isinstance(deficit_meta, dict) and "n_added" in deficit_meta
+                else max(0, len(selected) - n_base)
+            )
+            _progress(
+                show,
+                "done: %d genes (%d base + %d deficit top-up).",
+                len(selected),
+                n_base,
+                n_extra,
+            )
         else:
             n_base = (
                 int(append_meta["n_base"])
@@ -942,6 +1030,28 @@ def highly_variable_genes(
             meta=meta,
             prior_scanpy_hvg=_prior_scanpy_hvg,
         )
+
+        if bool(opt.coverage):
+            from ._coverage import select_coverage_genes
+
+            cov_res = select_coverage_genes(
+                adata,
+                base_key="highly_variable",
+                method=opt.coverage_method,  # type: ignore[arg-type]
+                min_markers_per_cluster=int(opt.coverage_quota),
+                pool_size=int(opt.deficit_pool),
+                max_added=opt.coverage_max_added,
+                min_logfc=float(opt.deficit_min_logfc),
+                max_padj=float(opt.deficit_max_padj),
+                min_cluster_cells=int(opt.deficit_min_cells),
+                batch_key=batch_key,
+                layer=counts_layer,
+                random_state=random_state,
+                inplace=inplace,
+            )
+            if not inplace and cov_res is not None and result is not None:
+                for col in cov_res.columns:
+                    result[col] = cov_res[col].to_numpy()
 
         _restore_or_drop_internal_layers(adata, _hvg_snap)
 

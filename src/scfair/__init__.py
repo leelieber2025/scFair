@@ -1,32 +1,27 @@
-"""scFair: structure-aware HVG list size and same-rank append at the cutoff.
+"""scFair: dual-track geometry-aware HVG selection and fair marker coverage.
 
 Public API:
 
-1. **How many genes (``n``)?** Default ``n_top_genes="auto"`` estimates a base
-   size from multi-seed density structure. Pass a fixed int (e.g. ``2000``)
-   when a protocol already locks the length. Auto is multi-seed and slower
-   than a fixed ``k``.
-2. **Hard top-``k`` cutoff.** Global ranking is driven by large populations;
-   markers for smaller types often sit just below the cut. Default ``append``
-   keeps the global top-``k`` and adds a short same-rank tail
-   (``top-(k+m)``). Use ``balance_method="none"`` for pure top-``k``.
-3. **How many populations?** :func:`~scfair.pp.estimate_n_populations` reads
-   a 3D density field so you need not sweep Leiden resolution (requires
-   ``sc.pp.neighbors`` first). Works best on well-separated data up to about
-   20 populations; can under-count many tiny groups.
+1. **Track A — PCA / clustering HVGs** (:func:`~scfair.pp.highly_variable_genes`):
+   ``n_top_genes="auto"`` estimates a geometry-aware base size ``k`` from
+   multi-seed 3D density structure. ``balance_method`` supports ``"append"``
+   (same-rank ``top-(k+m)``), ``"deficit"`` (per-cluster minimum marker quota,
+   topping up only under-represented clusters), and ``"none"`` (pure ``top-k``).
+2. **Track B — Fair marker coverage** (:func:`~scfair.pp.select_coverage_genes`):
+   builds a superset mask (``adata.var["highly_variable_coverage"]``) ensuring
+   every discovered subpopulation retains at least ``N`` specific markers —
+   for gene subsetting, reference mapping, scVI, or targeted gene panels —
+   without distorting the PCA mask.
+3. **Population count** (:func:`~scfair.pp.estimate_n_populations`): reads a 3D
+   density field after ``sc.pp.neighbors``.
 
 Usage::
 
     import scfair as scf
-    scf.pp.highly_variable_genes(adata)  # default: auto n + append
-    # locked protocol / paper (skip structure auto):
-    # scf.pp.highly_variable_genes(adata, n_top_genes=2000)
-    # pure top-k (no append tail):
-    # scf.pp.highly_variable_genes(adata, n_top_genes=2000, balance_method="none")
-    # label-free population count (needs sc.pp.neighbors first):
-    scf.pp.estimate_n_populations(adata)
-    # optional pre-call planning from known labels:
-    scf.pp.diagnose_from_labels(adata.obs["cell_type"])
+    scf.pp.highly_variable_genes(adata)  # Track A: adata.var["highly_variable"]
+    scf.pp.select_coverage_genes(adata)  # Track B: adata.var["highly_variable_coverage"]
+    # Or Track A with per-cluster deficit top-up:
+    # scf.pp.highly_variable_genes(adata, balance_method="deficit")
 """
 
 from . import pp
@@ -37,12 +32,14 @@ from .pp import (
     estimate_n_populations,
     highly_variable_genes,
     restore_raw_counts,
+    select_coverage_genes,
 )
 
 __all__ = [
     "__version__",
     "pp",
     "highly_variable_genes",
+    "select_coverage_genes",
     "HVGOptions",
     "diagnose_from_labels",
     "estimate_n_populations",

@@ -68,6 +68,24 @@ class HVGOptions:
     # ``0``/``N`` is never overridden.
     append_budget: int | None = None
 
+    # Per-cluster minimum marker quota settings for ``balance_method="deficit"``
+    # (Track A) — top up only deprived clusters until each has at least
+    # ``deficit_quota`` of its top ``deficit_pool`` specific markers.
+    deficit_quota: int = 25
+    deficit_pool: int = 50
+    deficit_min_logfc: float = 0.5
+    deficit_max_padj: float = 0.05
+    deficit_min_cells: int = 10
+    deficit_max_added: int | None = 500
+
+    # Optional Track B fair marker-coverage mask (``highly_variable_coverage``)
+    # computed in the same call. Keeps ``highly_variable`` clean for PCA while
+    # providing a superset mask for subsetting, annotation, scVI, or gene panels.
+    coverage: bool = False
+    coverage_method: str = "deficit"
+    coverage_quota: int = 35
+    coverage_max_added: int | None = 500
+
     # Opt-in: keep a full raw-count sidecar in ``uns['scfair']['raw_snapshot']``
     # after HVG. Restore with :func:`~scfair.pp.restore_raw_counts`. Default False.
     store_raw: bool | str = False
