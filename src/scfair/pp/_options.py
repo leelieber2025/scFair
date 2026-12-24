@@ -80,10 +80,11 @@ class HVGOptions:
     deficit_min_cells: int = 10
     deficit_max_added: int | None = 500
 
-    # Unstructured noise pruning settings for ``balance_method="prune"`` (Track A):
+    # Unstructured noise pruning settings for ``balance_method="prune"`` / ``"auto"``:
     # drop HVGs whose kNN Moran's I permutation-null Z-score < ``prune_min_z``.
-    prune_min_z: float = 3.0
-    prune_min_genes: int = 500
+    # ``None`` uses mode defaults (auto: Z=2.0, min_genes=1000; prune: Z=3.0, min_genes=500).
+    prune_min_z: float | None = None
+    prune_min_genes: int | None = None
 
     # Optional Track B fair marker-coverage mask (``highly_variable_coverage``)
     # computed in the same call. Keeps ``highly_variable`` clean for PCA while

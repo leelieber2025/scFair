@@ -1,20 +1,14 @@
 """Fair marker-coverage augmentation (Track B) and noise-pruning / deficit helpers (Track A).
 
-Track A helpers:
-- ``_prune_unstructured_hvgs`` (``balance_method="prune"``): computes analytical
-  Cliff-Ord Moran's I permutation-null Z-scores on a lightweight kNN graph and
-  drops unstructured white-noise HVGs (``Z < prune_min_z``) without losing true
-  markers.
-- ``_augment_deficit_genes`` (``balance_method="deficit"``): water-filling
-  max-min top-up for under-represented clusters.
-
-Track B entry point:
-- :func:`select_coverage_genes`: builds a superset mask
-  (``adata.var["highly_variable_coverage"]``) targeting at least
-  ``min_markers_per_cluster`` specific markers per discovered subpopulation,
-  with detection-rate specificity gates (blocking housekeeping / mito / ribo),
-  batch-consistency gating, optional 1-vs-nearest-sister-cluster contrast,
-  water-filling fairness under caps, and HDF5-safe DataFrame audit summaries.
+Shared single-source-of-truth helpers:
+- ``_build_graph_context``: builds PCA + kNN graph(s) once (pooled or per-batch).
+- ``_prune_from_context`` / ``_prune_unstructured_hvgs``: Track A noise pruning.
+- ``_rank_specific_markers_single`` / ``_rank_specific_markers_batched``: unified
+  specificity-gated marker ranking supporting ``contrast in ("rest", "nearest", "both")``
+  and >=50% cross-batch consistency (for BOTH supervised ``groupby`` and unsupervised
+  ``batch_key`` paths!).
+- ``_run_auto_dual_track``: single-pass Track A + Track B reusing one graph context.
+- :func:`select_coverage_genes`: Track B public entry point.
 """
 
 from __future__ import annotations
@@ -72,12 +66,7 @@ def _prepare_log_adata(
     layer: str | None = None,
     obs_cols: list[str] | None = None,
 ) -> tuple[ad.AnnData | None, str | None]:
-    """Build a slim, log-normalized AnnData without mutating ``adata``.
-
-    Returns ``(ad_log, reason_if_invalid)``. Detects scaled/negative matrices
-    (when no integer counts layer is available) and warns clearly instead of
-    silently producing 0 markers.
-    """
+    """Build a slim, log-normalized AnnData without mutating ``adata``."""
     if layer is not None:
         if layer not in adata.layers:
             raise ValueError(f"layer={layer!r} not in adata.layers")
@@ -116,7 +105,6 @@ def _prepare_log_adata(
         sc.pp.normalize_total(tmp, target_sum=1e4)
         sc.pp.log1p(tmp)
     else:
-        # Linear non-integer counts/TPM (e.g., max > 50): normalize + log1p
         d = tmp.X.data if sp.issparse(tmp.X) else np.asarray(tmp.X).ravel()
         if d.size and float(np.nanmax(d)) > 50.0:
             sc.pp.normalize_total(tmp, target_sum=1e4)
@@ -143,28 +131,6 @@ def _build_base_graph(
     sc.tl.pca(sub, n_comps=n_pcs, svd_solver="arpack", random_state=random_state, mask_var=None)
     sc.pp.neighbors(sub, n_neighbors=n_neighbors, n_pcs=n_pcs, random_state=random_state)
     return sub
-
-
-def _cluster_from_base(
-    ad_log: ad.AnnData,
-    base_genes: list[str],
-    *,
-    resolution: float = 1.0,
-    random_state: int = 0,
-) -> tuple[np.ndarray | None, sp.spmatrix | None]:
-    """Run lightweight PCA + kNN + Leiden on ``base_genes``; return (labels, W)."""
-    sub = _build_base_graph(ad_log, base_genes, random_state=random_state)
-    if sub is None:
-        return None, None
-    sc.tl.leiden(
-        sub,
-        resolution=float(resolution),
-        flavor="igraph",
-        n_iterations=2,
-        directed=False,
-        random_state=random_state,
-    )
-    return sub.obs["leiden"].astype(str).to_numpy(), sub.obsp["connectivities"]
 
 
 def _morans_i_and_z_sparse(
@@ -219,6 +185,115 @@ def _morans_i_and_z_sparse(
     return I_val, Z_val
 
 
+def _build_graph_context(
+    ad_log: ad.AnnData,
+    valid_base: list[str],
+    *,
+    batch_key: str | None = None,
+    min_batch_cells: int = 30,
+    random_state: int = 0,
+) -> dict[str, Any]:
+    """Build PCA + kNN graph(s) once (per-batch if ``batch_key`` is set, else pooled)."""
+    batch_graphs: list[tuple[str, ad.AnnData, ad.AnnData]] = []
+    pooled_graph: ad.AnnData | None = None
+
+    if batch_key is not None and batch_key in ad_log.obs.columns:
+        batches = ad_log.obs[batch_key].astype(str).to_numpy()
+        for bv in pd.unique(batches):
+            bmask = batches == bv
+            if int(bmask.sum()) < int(min_batch_cells):
+                continue
+            sub_b_log = ad_log[bmask].copy()
+            sub_b_graph = _build_base_graph(sub_b_log, valid_base, random_state=random_state)
+            if sub_b_graph is not None:
+                batch_graphs.append((str(bv), sub_b_log, sub_b_graph))
+
+    if not batch_graphs:
+        pooled_graph = _build_base_graph(ad_log, valid_base, random_state=random_state)
+
+    return {"batch_graphs": batch_graphs, "pooled_graph": pooled_graph}
+
+
+def _prune_from_context(
+    ad_log: ad.AnnData,
+    valid_base: list[str],
+    ctx: dict[str, Any],
+    *,
+    min_z: float = 3.0,
+    min_genes: int = 500,
+    max_frac: float | None = None,
+    method_label: str = "prune",
+) -> tuple[list[str], dict[str, Any]]:
+    """Single source of truth for Moran-Z noise pruning (used by both ``prune`` and ``auto``)."""
+    n_base = len(valid_base)
+    floor_n = min(int(min_genes), n_base)
+    if max_frac is not None:
+        max_drop = int(math.floor(float(max_frac) * n_base))
+        floor_n = min(n_base, max(floor_n, n_base - max_drop))
+
+    if n_base <= floor_n:
+        return list(valid_base), {
+            "method": method_label,
+            "min_z": float(min_z),
+            "max_frac": max_frac,
+            "min_genes": int(floor_n),
+            "n_base": n_base,
+            "n_pruned": 0,
+            "n_kept": n_base,
+            "frac_pruned": 0.0,
+            "reason": "base_at_or_below_floor",
+        }
+
+    batch_graphs = ctx["batch_graphs"]
+    pooled_graph = ctx["pooled_graph"]
+    Z_series: pd.Series | None = None
+    mode_tag = "pooled"
+
+    if batch_graphs:
+        z_list = [
+            _morans_i_and_z_sparse(sub_b_log[:, valid_base].X, sub_b_graph.obsp["connectivities"])[1]
+            for _, sub_b_log, sub_b_graph in batch_graphs
+        ]
+        Z_series = pd.Series(np.nanmedian(np.vstack(z_list), axis=0), index=valid_base)
+        mode_tag = f"per_batch_median({len(z_list)})"
+    elif pooled_graph is not None:
+        _, z_all = _morans_i_and_z_sparse(
+            ad_log[:, valid_base].X, pooled_graph.obsp["connectivities"]
+        )
+        Z_series = pd.Series(z_all, index=valid_base)
+
+    if Z_series is None:
+        return list(valid_base), {
+            "method": method_label,
+            "min_z": float(min_z),
+            "max_frac": max_frac,
+            "min_genes": int(floor_n),
+            "n_base": n_base,
+            "n_pruned": 0,
+            "n_kept": n_base,
+            "frac_pruned": 0.0,
+            "reason": "too_few_cells_or_pcs",
+        }
+
+    kept = [g for g in valid_base if float(Z_series[g]) >= float(min_z)]
+    if len(kept) < floor_n:
+        top_set = set(Z_series.sort_values(ascending=False).index[:floor_n].tolist())
+        kept = [g for g in valid_base if g in top_set]
+
+    n_pruned = n_base - len(kept)
+    return kept, {
+        "method": method_label,
+        "min_z": float(min_z),
+        "max_frac": max_frac,
+        "min_genes": int(floor_n),
+        "n_base": n_base,
+        "n_pruned": int(n_pruned),
+        "n_kept": len(kept),
+        "frac_pruned": float(n_pruned / max(n_base, 1)),
+        "mode": mode_tag,
+    }
+
+
 def _prune_unstructured_hvgs(
     adata: Any,
     base_genes: list[str],
@@ -226,6 +301,7 @@ def _prune_unstructured_hvgs(
     counts_layer: str | None = None,
     min_z: float = 3.0,
     min_genes: int = 500,
+    max_frac: float | None = None,
     batch_key: str | None = None,
     random_state: int = 0,
 ) -> tuple[list[str], dict[str, Any]]:
@@ -240,275 +316,20 @@ def _prune_unstructured_hvgs(
             "n_base": len(base_str),
             "n_pruned": 0,
             "n_kept": len(base_str),
+            "frac_pruned": 0.0,
             "reason": reason,
         }
-
     valid_base = [g for g in base_str if g in ad_log.var_names]
-    if len(valid_base) <= int(min_genes):
-        return base_str, {
-            "method": "prune",
-            "min_z": float(min_z),
-            "n_base": len(base_str),
-            "n_pruned": 0,
-            "n_kept": len(base_str),
-            "reason": "base_at_or_below_min_genes",
-        }
-
-    Z_series: pd.Series | None = None
-    mode_tag = "pooled"
-    if batch_key is not None and batch_key in ad_log.obs.columns:
-        batches = ad_log.obs[batch_key].astype(str).to_numpy()
-        z_list = []
-        for bv in pd.unique(batches):
-            bmask = batches == bv
-            if int(bmask.sum()) < 30:
-                continue
-            sub_b = _build_base_graph(ad_log[bmask], valid_base, random_state=random_state)
-            if sub_b is None:
-                continue
-            _, zb = _morans_i_and_z_sparse(ad_log[bmask, valid_base].X, sub_b.obsp["connectivities"])
-            z_list.append(zb)
-        if z_list:
-            Z_series = pd.Series(np.nanmedian(np.vstack(z_list), axis=0), index=valid_base)
-            mode_tag = f"per_batch_median({len(z_list)})"
-
-    if Z_series is None:
-        sub = _build_base_graph(ad_log, valid_base, random_state=random_state)
-        if sub is None:
-            return base_str, {
-                "method": "prune",
-                "min_z": float(min_z),
-                "n_base": len(base_str),
-                "n_pruned": 0,
-                "n_kept": len(base_str),
-                "reason": "too_few_cells_or_pcs",
-            }
-        _, z_all = _morans_i_and_z_sparse(ad_log[:, valid_base].X, sub.obsp["connectivities"])
-        Z_series = pd.Series(z_all, index=valid_base)
-
-    kept = [g for g in valid_base if float(Z_series[g]) >= float(min_z)]
-    floor_n = min(int(min_genes), len(valid_base))
-    if len(kept) < floor_n:
-        top_set = set(Z_series.sort_values(ascending=False).index[:floor_n].tolist())
-        kept = [g for g in valid_base if g in top_set]
-
-    n_pruned = len(valid_base) - len(kept)
-    return kept, {
-        "method": "prune",
-        "min_z": float(min_z),
-        "min_genes": int(min_genes),
-        "n_base": len(valid_base),
-        "n_pruned": int(n_pruned),
-        "n_kept": len(kept),
-        "frac_pruned": float(n_pruned / max(len(valid_base), 1)),
-        "mode": mode_tag,
-    }
-
-
-def _run_auto_dual_track(
-    adata: Any,
-    base_genes: list[str],
-    *,
-    counts_layer: str | None = None,
-    prune_min_z: float = 2.0,
-    prune_max_frac: float = 0.30,
-    prune_min_genes: int = 1000,
-    coverage_quota: int = 35,
-    coverage_pool: int = 50,
-    coverage_max_added: int | None = 500,
-    min_logfc: float = 0.5,
-    max_padj: float = 0.05,
-    min_in_pct: float = 0.20,
-    min_pct_diff: float = 0.10,
-    max_out_pct: float = 0.50,
-    filter_mito: bool = True,
-    filter_ribo: bool = True,
-    min_cluster_cells: int = 10,
-    batch_key: str | None = None,
-    random_state: int = 0,
-) -> tuple[list[str], dict[str, Any], list[str], dict[str, Any]]:
-    """Single-pass automatic dual-track selection sharing one PCA+kNN graph.
-
-    1. Track A (PCA / clustering set): conservatively prunes unstructured
-       white-noise HVGs (``Moran Z < prune_min_z``), capped at ``prune_max_frac``
-       and floored at ``min(prune_min_genes, len(base_genes))``.
-    2. Track B (fair marker-coverage superset): reuses the exact same kNN graph
-       to run Leiden + gated water-filling ``deficit`` (``contrast="rest"``),
-       producing a clean, mito/ribo-free superset mask.
-    """
-    base_str = [str(g) for g in base_genes]
-    obs_cols = [batch_key] if batch_key is not None else []
-    ad_log, invalid_reason = _prepare_log_adata(adata, layer=counts_layer, obs_cols=obs_cols)
-    if ad_log is None:
-        prune_info = {
-            "method": "auto_prune",
-            "min_z": float(prune_min_z),
-            "max_frac": float(prune_max_frac),
-            "n_base": len(base_str),
-            "n_pruned": 0,
-            "n_kept": len(base_str),
-            "frac_pruned": 0.0,
-            "reason": invalid_reason,
-        }
-        _, cov_info = _select_from_cluster_markers(
-            base_str,
-            {},
-            {},
-            method="deficit",
-            min_markers_per_cluster=int(coverage_quota),
-            pool_size=int(coverage_pool),
-            max_added=coverage_max_added,
-        )
-        cov_info["clustering_source"] = invalid_reason or "invalid_input"
-        cov_info["reason"] = invalid_reason
-        return base_str, prune_info, base_str, cov_info
-
-    valid_base = [g for g in base_str if g in ad_log.var_names]
-    n_base = len(valid_base)
-    max_drop = int(math.floor(float(prune_max_frac) * n_base))
-    floor_n = min(n_base, max(min(int(prune_min_genes), n_base), n_base - max_drop))
-
-    # Build graph ONCE (pooled or per-batch) and reuse for both Track A pruning & Track B coverage
-    Z_series: pd.Series | None = None
-    prune_mode = "pooled"
-    reused_sub: ad.AnnData | None = None
-    batch_graphs: list[tuple[str, ad.AnnData, ad.AnnData]] = []
-
-    if batch_key is not None and batch_key in ad_log.obs.columns:
-        batches = ad_log.obs[batch_key].astype(str).to_numpy()
-        z_list = []
-        for bv in pd.unique(batches):
-            bmask = batches == bv
-            if int(bmask.sum()) < max(30, int(min_cluster_cells) * 2):
-                continue
-            sub_b_log = ad_log[bmask].copy()
-            sub_b_graph = _build_base_graph(sub_b_log, valid_base, random_state=random_state)
-            if sub_b_graph is None:
-                continue
-            _, zb = _morans_i_and_z_sparse(
-                sub_b_log[:, valid_base].X, sub_b_graph.obsp["connectivities"]
-            )
-            z_list.append(zb)
-            batch_graphs.append((str(bv), sub_b_log, sub_b_graph))
-        if z_list:
-            Z_series = pd.Series(np.nanmedian(np.vstack(z_list), axis=0), index=valid_base)
-            prune_mode = f"per_batch_median({len(z_list)})"
-
-    if Z_series is None:
-        reused_sub = _build_base_graph(ad_log, valid_base, random_state=random_state)
-        if reused_sub is not None:
-            _, z_all = _morans_i_and_z_sparse(
-                ad_log[:, valid_base].X, reused_sub.obsp["connectivities"]
-            )
-            Z_series = pd.Series(z_all, index=valid_base)
-
-    # Track A: conservative noise pruning
-    if Z_series is None or n_base <= floor_n:
-        kept_pca = list(valid_base)
-    else:
-        kept_pca = [g for g in valid_base if float(Z_series[g]) >= float(prune_min_z)]
-        if len(kept_pca) < floor_n:
-            top_set = set(Z_series.sort_values(ascending=False).index[:floor_n].tolist())
-            kept_pca = [g for g in valid_base if g in top_set]
-
-    n_pruned = n_base - len(kept_pca)
-    prune_info: dict[str, Any] = {
-        "method": "auto_prune",
-        "min_z": float(prune_min_z),
-        "max_frac": float(prune_max_frac),
-        "min_genes": int(floor_n),
-        "n_base": int(n_base),
-        "n_pruned": int(n_pruned),
-        "n_kept": int(len(kept_pca)),
-        "frac_pruned": float(n_pruned / max(n_base, 1)),
-        "mode": prune_mode,
-    }
-
-    # Track B: reuse graph(s) for Leiden + gated water-filling deficit
-    cluster_markers: dict[str, list[str]] = {}
-    cluster_sizes: dict[str, int] = {}
-    cov_source = "too_few_cells"
-    if batch_graphs:
-        n_b_used = 0
-        for bv, sub_b_log, sub_b_graph in batch_graphs:
-            sc.tl.leiden(
-                sub_b_graph,
-                resolution=1.0,
-                flavor="igraph",
-                n_iterations=2,
-                directed=False,
-                random_state=random_state,
-            )
-            lbl_b = sub_b_graph.obs["leiden"].astype(str).to_numpy()
-            mk_b, cs_b = _rank_specific_markers_single(
-                sub_b_log,
-                lbl_b,
-                contrast="rest",
-                pool_size=int(coverage_pool),
-                min_logfc=float(min_logfc),
-                max_padj=float(max_padj),
-                min_in_pct=float(min_in_pct),
-                min_pct_diff=float(min_pct_diff),
-                max_out_pct=float(max_out_pct),
-                filter_mito=bool(filter_mito),
-                filter_ribo=bool(filter_ribo),
-                min_cluster_cells=int(min_cluster_cells),
-            )
-            if mk_b:
-                n_b_used += 1
-                for cl, genes in mk_b.items():
-                    key = f"{bv}:{cl}"
-                    cluster_markers[key] = genes
-                    cluster_sizes[key] = cs_b.get(cl, 0)
-        cov_source = f"per_batch_leiden_reused({n_b_used})" if n_b_used else "too_few_clusters"
-    elif reused_sub is not None:
-        sc.tl.leiden(
-            reused_sub,
-            resolution=1.0,
-            flavor="igraph",
-            n_iterations=2,
-            directed=False,
-            random_state=random_state,
-        )
-        lbl = reused_sub.obs["leiden"].astype(str).to_numpy()
-        cluster_markers, cluster_sizes = _rank_specific_markers_single(
-            ad_log,
-            lbl,
-            contrast="rest",
-            pool_size=int(coverage_pool),
-            min_logfc=float(min_logfc),
-            max_padj=float(max_padj),
-            min_in_pct=float(min_in_pct),
-            min_pct_diff=float(min_pct_diff),
-            max_out_pct=float(max_out_pct),
-            filter_mito=bool(filter_mito),
-            filter_ribo=bool(filter_ribo),
-            min_cluster_cells=int(min_cluster_cells),
-        )
-        cov_source = "internal_leiden_reused"
-
-    cov_added, cov_info = _select_from_cluster_markers(
-        kept_pca,
-        cluster_markers,
-        cluster_sizes,
-        method="deficit",
-        min_markers_per_cluster=int(coverage_quota),
-        pool_size=int(coverage_pool),
-        max_added=coverage_max_added,
+    ctx = _build_graph_context(ad_log, valid_base, batch_key=batch_key, random_state=random_state)
+    return _prune_from_context(
+        ad_log,
+        valid_base,
+        ctx,
+        min_z=min_z,
+        min_genes=min_genes,
+        max_frac=max_frac,
+        method_label="prune",
     )
-    cov_info["clustering_source"] = cov_source
-    cov_info["contrast"] = "rest"
-    cov_info["min_logfc"] = float(min_logfc)
-    cov_info["max_padj"] = float(max_padj)
-    cov_info["min_in_pct"] = float(min_in_pct)
-    cov_info["min_pct_diff"] = float(min_pct_diff)
-    cov_info["max_out_pct"] = float(max_out_pct)
-    cov_info["filter_mito"] = bool(filter_mito)
-    cov_info["filter_ribo"] = bool(filter_ribo)
-    cov_info["min_cluster_cells"] = int(min_cluster_cells)
-    cov_info["batch_key"] = batch_key
-    cov_info["groupby"] = None
-    return kept_pca, prune_info, kept_pca + cov_added, cov_info
 
 
 def _detection_rates(
@@ -595,12 +416,10 @@ def _rank_specific_markers_single(
     tmp.obs["_scfair_grp"] = pd.Categorical(lbl_sub, categories=valid)
     var_to_idx = {str(g): i for i, g in enumerate(tmp.var_names)}
 
-    # Precompute global in_pct / out_pct per valid cluster once (fast sparse sum)
     global_in: dict[str, np.ndarray] = {}
     global_out: dict[str, np.ndarray] = {}
     for grp in valid:
-        gmask = lbl_sub == grp
-        global_in[grp], global_out[grp] = _detection_rates(tmp.X, gmask)
+        global_in[grp], global_out[grp] = _detection_rates(tmp.X, lbl_sub == grp)
 
     n_fetch = min(max(int(pool_size) * 4, 200), int(tmp.n_vars))
     rest_markers: dict[str, list[str]] = {g: [] for g in valid}
@@ -688,7 +507,6 @@ def _rank_specific_markers_single(
         return rest_markers, cluster_sizes
     if contrast == "nearest":
         return nearest_markers, cluster_sizes
-    # "both": interleave sister-contrast and 1-vs-rest markers (deduplicated) up to pool_size
     merged: dict[str, list[str]] = {}
     for grp in valid:
         seen: set[str] = set()
@@ -708,12 +526,13 @@ def _rank_specific_markers_single(
     return merged, cluster_sizes
 
 
-def _rank_specific_markers_batched(
+def _rank_markers_from_context(
     ad_log: ad.AnnData,
-    base_genes: list[str],
+    valid_base: list[str],
+    ctx: dict[str, Any],
     *,
-    groupby: str | None,
-    batch_key: str,
+    groupby: str | None = None,
+    batch_key: str | None = None,
     contrast: ContrastMode = "rest",
     pool_size: int = 50,
     min_logfc: float = 0.5,
@@ -727,175 +546,129 @@ def _rank_specific_markers_batched(
     resolution: float = 1.0,
     random_state: int = 0,
 ) -> tuple[dict[str, list[str]], dict[str, int], str]:
-    """Batch-consistent specific marker ranking.
+    """Single source of truth for marker ranking across all modes (pooled/batched, supervised/unsupervised).
 
-    Fixes donor-specific gene leakage: absent batches are scored as 0 (never
-    ignored), and a gene must pass the specificity + significance gates in at
-    least 50% of the batches where that cluster is present.
+    - ``batch_key`` + ``groupby``: calls ``_rank_specific_markers_single`` per batch (honoring
+      ``contrast``!) and requires each gene to pass in >= 50% of batches where that cluster
+      is present (absent batches scored 0).
+    - ``batch_key`` + unsupervised (``groupby=None``): runs Leiden per batch on reused batch
+      graphs, calls ``_rank_specific_markers_single`` per batch, and requires each candidate
+      gene to pass in >= 50% of active batches (blocking single-donor genes!).
     """
-    batches = ad_log.obs[batch_key].astype(str).to_numpy()
-    uniq_b = pd.unique(batches)
+    rank_kw = dict(
+        contrast=contrast,
+        pool_size=pool_size,
+        min_logfc=min_logfc,
+        max_padj=max_padj,
+        min_in_pct=min_in_pct,
+        min_pct_diff=min_pct_diff,
+        max_out_pct=max_out_pct,
+        filter_mito=filter_mito,
+        filter_ribo=filter_ribo,
+        min_cluster_cells=min_cluster_cells,
+    )
 
-    if groupby is not None:
-        labels_all = ad_log.obs[groupby].astype(str).to_numpy()
-        vc_all = pd.Series(labels_all).value_counts()
-        # cluster -> total number of batches where cluster had >= min_cluster_cells
-        n_batches_present: dict[str, int] = {}
-        # cluster -> gene -> list of (score, lfc, padj, passed_gate) for batches where gene appeared
-        per_cl_stats: dict[str, dict[str, list[tuple[float, float, float, bool]]]] = {}
-        n_batches_used = 0
-        var_to_idx = {str(g): i for i, g in enumerate(ad_log.var_names)}
+    batch_graphs = ctx["batch_graphs"]
+    pooled_graph = ctx["pooled_graph"]
 
-        for bv in uniq_b:
-            bmask = batches == bv
-            if int(bmask.sum()) < int(min_cluster_cells) * 2:
-                continue
-            sub_b = ad_log[bmask].copy()
-            lbl_b = labels_all[bmask]
-            vc = pd.Series(lbl_b).value_counts()
-            valid = vc[vc >= int(min_cluster_cells)].index.tolist()
-            if len(valid) < 2:
-                continue
-            n_batches_used += 1
-            vmask = np.isin(lbl_b, valid)
-            sub_b = sub_b[vmask].copy()
-            lbl_v = lbl_b[vmask]
-            sub_b.obs["_scfair_grp"] = pd.Categorical(lbl_v, categories=valid)
-            n_fetch = min(max(int(pool_size) * 4, 200), int(sub_b.n_vars))
-            sc.tl.rank_genes_groups(
-                sub_b,
-                groupby="_scfair_grp",
-                method="wilcoxon",
-                n_genes=n_fetch,
-                use_raw=False,
-            )
-            rg = sub_b.uns["rank_genes_groups"]
-            for grp in valid:
-                n_batches_present[grp] = n_batches_present.get(grp, 0) + 1
-                in_p, out_p = _detection_rates(sub_b.X, lbl_v == grp)
-                cl_dict = per_cl_stats.setdefault(str(grp), {})
-                for nm, sc_val, lfc, p in zip(
-                    rg["names"][grp],
-                    rg["scores"][grp],
-                    rg["logfoldchanges"][grp],
-                    rg["pvals_adj"][grp],
-                ):
-                    nm_s = str(nm)
-                    if _is_excluded_gene(nm_s, filter_mito=filter_mito, filter_ribo=filter_ribo):
-                        continue
-                    if not (np.isfinite(sc_val) and np.isfinite(lfc) and np.isfinite(p)):
-                        continue
-                    idx = var_to_idx[nm_s]
-                    passed = bool(
-                        float(lfc) > float(min_logfc)
-                        and float(p) < float(max_padj)
-                        and in_p[idx] >= float(min_in_pct)
-                        and (in_p[idx] - out_p[idx]) >= float(min_pct_diff)
-                        and out_p[idx] <= float(max_out_pct)
-                    )
-                    cl_dict.setdefault(nm_s, []).append(
-                        (float(sc_val), float(lfc), float(p), passed)
-                    )
-
-        if n_batches_used == 0:
-            mk, cs = _rank_specific_markers_single(
-                ad_log,
-                labels_all,
-                contrast="rest",
-                pool_size=pool_size,
-                min_logfc=min_logfc,
-                max_padj=max_padj,
-                min_in_pct=min_in_pct,
-                min_pct_diff=min_pct_diff,
-                max_out_pct=max_out_pct,
-                filter_mito=filter_mito,
-                filter_ribo=filter_ribo,
-                min_cluster_cells=min_cluster_cells,
-            )
-            return mk, cs, "pooled_fallback_small_batches"
-
-        out: dict[str, list[str]] = {}
-        cluster_sizes = {grp: int(vc_all.get(grp, 0)) for grp in n_batches_present}
-        for grp, nb in n_batches_present.items():
-            min_pass_batches = math.ceil(nb / 2.0)
-            gmap = per_cl_stats.get(grp, {})
-            scored: list[tuple[float, str]] = []
-            for nm_s, vals in gmap.items():
-                n_passed = sum(1 for v in vals if v[3])
-                if n_passed < min_pass_batches:
+    if batch_key is not None and batch_graphs:
+        if groupby is not None:
+            labels_all = ad_log.obs[groupby].astype(str).to_numpy()
+            vc_all = pd.Series(labels_all).value_counts()
+            n_batches_present: dict[str, int] = {}
+            # cluster -> gene -> list of rank-scores (higher = better rank in batch)
+            per_cl_ranks: dict[str, dict[str, list[float]]] = {}
+            n_batches_used = 0
+            for _, sub_b_log, sub_b_graph in batch_graphs:
+                lbl_b = sub_b_log.obs[groupby].astype(str).to_numpy()
+                W_b = sub_b_graph.obsp["connectivities"] if contrast in ("nearest", "both") else None
+                mk_b, _ = _rank_specific_markers_single(sub_b_log, lbl_b, W=W_b, **rank_kw)
+                if not mk_b:
                     continue
-                # Pad absent batches with neutral/null values (score=0, lfc=0, padj=1)
-                n_miss = max(0, nb - len(vals))
-                scores_full = [v[0] for v in vals] + [0.0] * n_miss
-                lfcs_full = [v[1] for v in vals] + [0.0] * n_miss
-                padjs_full = [v[2] for v in vals] + [1.0] * n_miss
-                med_sc = float(np.median(scores_full))
-                med_lfc = float(np.median(lfcs_full))
-                med_p = float(np.median(padjs_full))
-                if med_lfc > float(min_logfc) and med_p < float(max_padj):
-                    scored.append((med_sc, nm_s))
-            scored.sort(key=lambda x: -x[0])
-            out[grp] = [nm for _, nm in scored[: int(pool_size)]]
-        return out, cluster_sizes, f"per_batch_consistent({n_batches_used})"
+                n_batches_used += 1
+                for grp, glist in mk_b.items():
+                    n_batches_present[grp] = n_batches_present.get(grp, 0) + 1
+                    gmap = per_cl_ranks.setdefault(grp, {})
+                    for rank_idx, nm in enumerate(glist):
+                        # Normalized rank score in (0, 1]
+                        gmap.setdefault(nm, []).append(float(pool_size - rank_idx) / float(pool_size))
 
-    # Unsupervised + batch_key: cluster and rank within each batch independently
-    out_unsup: dict[str, list[str]] = {}
-    sizes_unsup: dict[str, int] = {}
-    n_batches_used = 0
-    for bv in uniq_b:
-        bmask = batches == bv
-        if int(bmask.sum()) < int(min_cluster_cells) * 2:
-            continue
-        sub_b = ad_log[bmask].copy()
-        lbl_b, W_b = _cluster_from_base(
-            sub_b, base_genes, resolution=resolution, random_state=random_state
-        )
-        if lbl_b is None:
-            continue
-        mk_b, cs_b = _rank_specific_markers_single(
-            sub_b,
-            lbl_b,
-            W=W_b,
-            contrast=contrast,
-            pool_size=pool_size,
-            min_logfc=min_logfc,
-            max_padj=max_padj,
-            min_in_pct=min_in_pct,
-            min_pct_diff=min_pct_diff,
-            max_out_pct=max_out_pct,
-            filter_mito=filter_mito,
-            filter_ribo=filter_ribo,
-            min_cluster_cells=min_cluster_cells,
-        )
-        if mk_b:
-            n_batches_used += 1
-            for cl, genes in mk_b.items():
-                key = f"{bv}:{cl}"
-                out_unsup[key] = genes
-                sizes_unsup[key] = cs_b.get(cl, 0)
-    if n_batches_used == 0:
-        lbl, W_all = _cluster_from_base(
-            ad_log, base_genes, resolution=resolution, random_state=random_state
-        )
-        if lbl is None:
+            if n_batches_used > 0:
+                out: dict[str, list[str]] = {}
+                cluster_sizes = {grp: int(vc_all.get(grp, 0)) for grp in n_batches_present}
+                for grp, nb in n_batches_present.items():
+                    min_pass = math.ceil(nb / 2.0)
+                    gmap = per_cl_ranks.get(grp, {})
+                    scored: list[tuple[float, str]] = []
+                    for nm, scores in gmap.items():
+                        if len(scores) < min_pass:
+                            continue
+                        # Pad absent batches with 0.0 before taking median
+                        full_scores = scores + [0.0] * max(0, nb - len(scores))
+                        scored.append((float(np.median(full_scores)), nm))
+                    scored.sort(key=lambda x: (-x[0], x[1]))
+                    out[grp] = [nm for _, nm in scored[: int(pool_size)]]
+                return out, cluster_sizes, f"per_batch_consistent({n_batches_used})"
+        else:
+            # Unsupervised + batch_key: cluster & rank per batch, then enforce
+            # cross-batch consistency (>= 50% of active batches) so single-donor
+            # genes can NEVER leak into coverage!
+            per_batch_mk: list[tuple[str, dict[str, list[str]], dict[str, int]]] = []
+            gene_batch_presence: dict[str, set[str]] = {}
+            for bv, sub_b_log, sub_b_graph in batch_graphs:
+                sc.tl.leiden(
+                    sub_b_graph,
+                    resolution=float(resolution),
+                    flavor="igraph",
+                    n_iterations=2,
+                    directed=False,
+                    random_state=random_state,
+                )
+                lbl_b = sub_b_graph.obs["leiden"].astype(str).to_numpy()
+                W_b = sub_b_graph.obsp["connectivities"] if contrast in ("nearest", "both") else None
+                mk_b, cs_b = _rank_specific_markers_single(sub_b_log, lbl_b, W=W_b, **rank_kw)
+                if mk_b:
+                    per_batch_mk.append((bv, mk_b, cs_b))
+                    for glist in mk_b.values():
+                        for nm in glist:
+                            gene_batch_presence.setdefault(nm, set()).add(bv)
+
+            n_b_used = len(per_batch_mk)
+            if n_b_used > 0:
+                min_batches_gene = math.ceil(n_b_used / 2.0)
+                consistent_genes = {
+                    nm for nm, bset in gene_batch_presence.items() if len(bset) >= min_batches_gene
+                }
+                out_u: dict[str, list[str]] = {}
+                sizes_u: dict[str, int] = {}
+                for bv, mk_b, cs_b in per_batch_mk:
+                    for cl, glist in mk_b.items():
+                        key = f"{bv}:{cl}"
+                        out_u[key] = [g for g in glist if g in consistent_genes]
+                        sizes_u[key] = cs_b.get(cl, 0)
+                return out_u, sizes_u, f"per_batch_leiden_consistent({n_b_used})"
+
+    # Pooled path (no batch_key, or fallback when batches are too small)
+    W_all = pooled_graph.obsp["connectivities"] if pooled_graph is not None else None
+    if groupby is not None:
+        labels = ad_log.obs[groupby].astype(str).to_numpy()
+        tag = f"groupby:{groupby}" if batch_key is None else "pooled_fallback_small_batches"
+    else:
+        if pooled_graph is None:
             return {}, {}, "too_few_cells"
-        mk, cs = _rank_specific_markers_single(
-            ad_log,
-            lbl,
-            W=W_all,
-            contrast=contrast,
-            pool_size=pool_size,
-            min_logfc=min_logfc,
-            max_padj=max_padj,
-            min_in_pct=min_in_pct,
-            min_pct_diff=min_pct_diff,
-            max_out_pct=max_out_pct,
-            filter_mito=filter_mito,
-            filter_ribo=filter_ribo,
-            min_cluster_cells=min_cluster_cells,
+        sc.tl.leiden(
+            pooled_graph,
+            resolution=float(resolution),
+            flavor="igraph",
+            n_iterations=2,
+            directed=False,
+            random_state=random_state,
         )
-        return mk, cs, "pooled_fallback_small_batches"
-    return out_unsup, sizes_unsup, f"per_batch_leiden({n_batches_used})"
+        labels = pooled_graph.obs["leiden"].astype(str).to_numpy()
+        tag = "internal_leiden" if batch_key is None else "pooled_fallback_small_batches"
+
+    mk, cs = _rank_specific_markers_single(ad_log, labels, W=W_all, **rank_kw)
+    return mk, cs, tag
 
 
 def _select_from_cluster_markers(
@@ -910,8 +683,8 @@ def _select_from_cluster_markers(
 ) -> tuple[list[str], dict[str, Any]]:
     """Apply water-filling ``deficit``, ``strict``, or ``round_robin`` selection.
 
-    Returns HDF5-safe metadata (per-cluster summary stored as a DataFrame rather
-    than a dict keyed by cluster names that may contain ``'/'``).
+    Stores per-cluster summary as an HDF5-safe DataFrame (never dict keyed by
+    cluster names that may contain ``'/'``).
     """
     selected = set(base_genes)
     added: list[str] = []
@@ -933,10 +706,7 @@ def _select_from_cluster_markers(
         ptrs = {c: 0 for c in clusters}
 
         if method == "deficit":
-            # Water-filling max-min: every step gives +1 gene to the cluster
-            # with the lowest current coverage (< quota). Fair even when capped!
             while cap is None or len(added) < cap:
-                # Advance pointers past already-selected genes
                 eligible: list[str] = []
                 for c in clusters:
                     if cov_curr[c] >= quota:
@@ -958,14 +728,12 @@ def _select_from_cluster_markers(
                     if g in pset:
                         cov_curr[c2] += 1
             if cap is not None and len(added) >= cap:
-                # Check if any cluster still had eligible markers below quota
                 for c in clusters:
                     if cov_curr[c] < quota and any(g not in selected for g in pools[c]):
                         hit_cap = True
                         break
 
         elif method == "strict":
-            # Water-filling across top-`quota` markers per cluster
             strict_pools = {c: pools[c][:quota] for c in clusters}
             while cap is None or len(added) < cap:
                 eligible = []
@@ -1073,6 +841,60 @@ def _select_from_cluster_markers(
     return added, info
 
 
+def _finalize_coverage_info(
+    info: dict[str, Any],
+    *,
+    mode_tag: str,
+    contrast: ContrastMode,
+    min_logfc: float,
+    max_padj: float,
+    min_in_pct: float,
+    min_pct_diff: float,
+    max_out_pct: float,
+    filter_mito: bool,
+    filter_ribo: bool,
+    min_cluster_cells: int,
+    batch_key: str | None,
+    groupby: str | None,
+    warn_unmet: bool,
+) -> dict[str, Any]:
+    info["clustering_source"] = mode_tag
+    info["contrast"] = str(contrast)
+    info["min_logfc"] = float(min_logfc)
+    info["max_padj"] = float(max_padj)
+    info["min_in_pct"] = float(min_in_pct)
+    info["min_pct_diff"] = float(min_pct_diff)
+    info["max_out_pct"] = float(max_out_pct)
+    info["filter_mito"] = bool(filter_mito)
+    info["filter_ribo"] = bool(filter_ribo)
+    info["min_cluster_cells"] = int(min_cluster_cells)
+    info["batch_key"] = batch_key
+    info["groupby"] = groupby
+    if (
+        warn_unmet
+        and info["method"] in ("deficit", "strict")
+        and info["n_clusters"] > 0
+        and info["n_clusters_deprived_after"] > 0
+    ):
+        reasons = []
+        if int(info["pool_size"]) < int(info["min_markers_per_cluster"]):
+            reasons.append(
+                f"pool_size={info['pool_size']} < min_markers_per_cluster={info['min_markers_per_cluster']}"
+            )
+        if info["hit_max_added"]:
+            reasons.append(f"hit max_added={info['max_added']}")
+        if not reasons:
+            reasons.append("fewer markers passed specificity/significance gates")
+        warnings.warn(
+            f"{info['n_clusters_deprived_after']}/{info['n_clusters']} cluster(s) remained "
+            f"below min_markers_per_cluster={info['min_markers_per_cluster']} "
+            f"(min_coverage_after={info['min_coverage_after']}; {'; '.join(reasons)}).",
+            UserWarning,
+            stacklevel=4,
+        )
+    return info
+
+
 def _augment_deficit_genes(
     adata: Any,
     base_genes: list[str],
@@ -1097,7 +919,7 @@ def _augment_deficit_genes(
     random_state: int = 0,
     warn_unmet: bool = True,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Internal helper shared by Track A (``balance_method='deficit'``) and Track B."""
+    """Shared coverage augmentation engine (Track A ``deficit`` and Track B)."""
     obs_cols = [c for c in (groupby, batch_key) if c is not None]
     ad_log, invalid_reason = _prepare_log_adata(adata, layer=counts_layer, obs_cols=obs_cols)
     base_str = [str(g) for g in base_genes]
@@ -1116,57 +938,38 @@ def _augment_deficit_genes(
         info["reason"] = invalid_reason
         return base_str, info
 
-    if batch_key is not None:
-        cluster_markers, cluster_sizes, mode_tag = _rank_specific_markers_batched(
+    valid_base = [g for g in base_str if g in ad_log.var_names]
+    need_graph = groupby is None or contrast in ("nearest", "both") or batch_key is not None
+    if need_graph:
+        ctx = _build_graph_context(
             ad_log,
-            base_str,
-            groupby=groupby,
+            valid_base,
             batch_key=batch_key,
-            contrast=contrast,
-            pool_size=pool_size,
-            min_logfc=min_logfc,
-            max_padj=max_padj,
-            min_in_pct=min_in_pct,
-            min_pct_diff=min_pct_diff,
-            max_out_pct=max_out_pct,
-            filter_mito=filter_mito,
-            filter_ribo=filter_ribo,
-            min_cluster_cells=min_cluster_cells,
-            resolution=resolution,
+            min_batch_cells=int(min_cluster_cells) * 2,
             random_state=random_state,
         )
     else:
-        W_graph: sp.spmatrix | None = None
-        if groupby is not None:
-            labels = ad_log.obs[groupby].astype(str).to_numpy()
-            mode_tag = f"groupby:{groupby}"
-            if contrast in ("nearest", "both"):
-                sub_g = _build_base_graph(ad_log, base_str, random_state=random_state)
-                W_graph = sub_g.obsp["connectivities"] if sub_g is not None else None
-        else:
-            labels, W_graph = _cluster_from_base(
-                ad_log, base_str, resolution=resolution, random_state=random_state
-            )
-            mode_tag = "internal_leiden"
-        if labels is None:
-            cluster_markers, cluster_sizes = {}, {}
-            mode_tag = "too_few_cells"
-        else:
-            cluster_markers, cluster_sizes = _rank_specific_markers_single(
-                ad_log,
-                labels,
-                W=W_graph,
-                contrast=contrast,
-                pool_size=pool_size,
-                min_logfc=min_logfc,
-                max_padj=max_padj,
-                min_in_pct=min_in_pct,
-                min_pct_diff=min_pct_diff,
-                max_out_pct=max_out_pct,
-                filter_mito=filter_mito,
-                filter_ribo=filter_ribo,
-                min_cluster_cells=min_cluster_cells,
-            )
+        ctx = {"batch_graphs": [], "pooled_graph": None}
+
+    cluster_markers, cluster_sizes, mode_tag = _rank_markers_from_context(
+        ad_log,
+        valid_base,
+        ctx,
+        groupby=groupby,
+        batch_key=batch_key,
+        contrast=contrast,
+        pool_size=pool_size,
+        min_logfc=min_logfc,
+        max_padj=max_padj,
+        min_in_pct=min_in_pct,
+        min_pct_diff=min_pct_diff,
+        max_out_pct=max_out_pct,
+        filter_mito=filter_mito,
+        filter_ribo=filter_ribo,
+        min_cluster_cells=min_cluster_cells,
+        resolution=resolution,
+        random_state=random_state,
+    )
 
     added, info = _select_from_cluster_markers(
         base_str,
@@ -1177,41 +980,155 @@ def _augment_deficit_genes(
         pool_size=pool_size,
         max_added=max_added,
     )
-    info["clustering_source"] = mode_tag
-    info["contrast"] = str(contrast)
-    info["min_logfc"] = float(min_logfc)
-    info["max_padj"] = float(max_padj)
-    info["min_in_pct"] = float(min_in_pct)
-    info["min_pct_diff"] = float(min_pct_diff)
-    info["max_out_pct"] = float(max_out_pct)
-    info["filter_mito"] = bool(filter_mito)
-    info["filter_ribo"] = bool(filter_ribo)
-    info["min_cluster_cells"] = int(min_cluster_cells)
-    info["batch_key"] = batch_key
-    info["groupby"] = groupby
-
-    if (
-        warn_unmet
-        and method in ("deficit", "strict")
-        and info["n_clusters"] > 0
-        and info["n_clusters_deprived_after"] > 0
-    ):
-        reasons = []
-        if int(pool_size) < int(min_markers_per_cluster):
-            reasons.append(f"pool_size={pool_size} < min_markers_per_cluster={min_markers_per_cluster}")
-        if info["hit_max_added"]:
-            reasons.append(f"hit max_added={max_added}")
-        if not reasons:
-            reasons.append("fewer markers passed specificity/significance gates")
-        warnings.warn(
-            f"{info['n_clusters_deprived_after']}/{info['n_clusters']} cluster(s) remained "
-            f"below min_markers_per_cluster={min_markers_per_cluster} "
-            f"(min_coverage_after={info['min_coverage_after']}; {'; '.join(reasons)}).",
-            UserWarning,
-            stacklevel=3,
-        )
-
+    _finalize_coverage_info(
+        info,
+        mode_tag=mode_tag,
+        contrast=contrast,
+        min_logfc=min_logfc,
+        max_padj=max_padj,
+        min_in_pct=min_in_pct,
+        min_pct_diff=min_pct_diff,
+        max_out_pct=max_out_pct,
+        filter_mito=filter_mito,
+        filter_ribo=filter_ribo,
+        min_cluster_cells=min_cluster_cells,
+        batch_key=batch_key,
+        groupby=groupby,
+        warn_unmet=warn_unmet,
+    )
     return base_str + added, info
+
+
+def _run_auto_dual_track(
+    adata: Any,
+    base_genes: list[str],
+    *,
+    counts_layer: str | None = None,
+    do_prune: bool = True,
+    prune_min_z: float = 2.0,
+    prune_max_frac: float = 0.30,
+    prune_min_genes: int = 1000,
+    coverage_method: CoverageMethod = "deficit",
+    coverage_contrast: ContrastMode = "rest",
+    coverage_quota: int = 35,
+    coverage_pool: int = 50,
+    coverage_max_added: int | None = 500,
+    min_logfc: float = 0.5,
+    max_padj: float = 0.05,
+    min_in_pct: float = 0.20,
+    min_pct_diff: float = 0.10,
+    max_out_pct: float = 0.50,
+    filter_mito: bool = True,
+    filter_ribo: bool = True,
+    min_cluster_cells: int = 10,
+    batch_key: str | None = None,
+    random_state: int = 0,
+) -> tuple[list[str], dict[str, Any] | None, list[str], dict[str, Any]]:
+    """Single-pass automatic dual-track sharing one graph context.
+
+    Calls the exact same ``_prune_from_context`` and ``_rank_markers_from_context``
+    as the standalone paths (zero duplicated logic!).
+    """
+    base_str = [str(g) for g in base_genes]
+    obs_cols = [batch_key] if batch_key is not None else []
+    ad_log, invalid_reason = _prepare_log_adata(adata, layer=counts_layer, obs_cols=obs_cols)
+    if ad_log is None:
+        prune_info = (
+            {
+                "method": "auto_prune",
+                "min_z": float(prune_min_z),
+                "max_frac": float(prune_max_frac),
+                "n_base": len(base_str),
+                "n_pruned": 0,
+                "n_kept": len(base_str),
+                "frac_pruned": 0.0,
+                "reason": invalid_reason,
+            }
+            if do_prune
+            else None
+        )
+        _, cov_info = _select_from_cluster_markers(
+            base_str,
+            {},
+            {},
+            method=coverage_method,
+            min_markers_per_cluster=int(coverage_quota),
+            pool_size=int(coverage_pool),
+            max_added=coverage_max_added,
+        )
+        cov_info["clustering_source"] = invalid_reason or "invalid_input"
+        cov_info["reason"] = invalid_reason
+        return base_str, prune_info, base_str, cov_info
+
+    valid_base = [g for g in base_str if g in ad_log.var_names]
+    ctx = _build_graph_context(
+        ad_log,
+        valid_base,
+        batch_key=batch_key,
+        min_batch_cells=max(30, int(min_cluster_cells) * 2),
+        random_state=random_state,
+    )
+
+    if do_prune:
+        kept_pca, prune_info = _prune_from_context(
+            ad_log,
+            valid_base,
+            ctx,
+            min_z=float(prune_min_z),
+            min_genes=int(prune_min_genes),
+            max_frac=float(prune_max_frac),
+            method_label="auto_prune",
+        )
+    else:
+        kept_pca = list(valid_base)
+        prune_info = None
+
+    cluster_markers, cluster_sizes, mode_tag = _rank_markers_from_context(
+        ad_log,
+        valid_base,
+        ctx,
+        groupby=None,
+        batch_key=batch_key,
+        contrast=coverage_contrast,
+        pool_size=int(coverage_pool),
+        min_logfc=float(min_logfc),
+        max_padj=float(max_padj),
+        min_in_pct=float(min_in_pct),
+        min_pct_diff=float(min_pct_diff),
+        max_out_pct=float(max_out_pct),
+        filter_mito=bool(filter_mito),
+        filter_ribo=bool(filter_ribo),
+        min_cluster_cells=int(min_cluster_cells),
+        resolution=1.0,
+        random_state=random_state,
+    )
+
+    cov_added, cov_info = _select_from_cluster_markers(
+        kept_pca,
+        cluster_markers,
+        cluster_sizes,
+        method=coverage_method,
+        min_markers_per_cluster=int(coverage_quota),
+        pool_size=int(coverage_pool),
+        max_added=coverage_max_added,
+    )
+    _finalize_coverage_info(
+        cov_info,
+        mode_tag=f"{mode_tag}_reused",
+        contrast=coverage_contrast,
+        min_logfc=float(min_logfc),
+        max_padj=float(max_padj),
+        min_in_pct=float(min_in_pct),
+        min_pct_diff=float(min_pct_diff),
+        max_out_pct=float(max_out_pct),
+        filter_mito=bool(filter_mito),
+        filter_ribo=bool(filter_ribo),
+        min_cluster_cells=int(min_cluster_cells),
+        batch_key=batch_key,
+        groupby=None,
+        warn_unmet=False,
+    )
+    return kept_pca, prune_info, kept_pca + cov_added, cov_info
 
 
 def select_coverage_genes(
@@ -1241,71 +1158,10 @@ def select_coverage_genes(
 ) -> pd.DataFrame | None:
     """Build a fair marker-coverage gene mask (Track B) on top of a base HVG set.
 
-    Unlike ``adata.var["highly_variable"]`` (Track A, tuned for clean PCA and
-    clustering), ``select_coverage_genes`` constructs a superset mask
-    (``adata.var[key_added]``) targeting at least ``min_markers_per_cluster``
-    specific markers per discovered subpopulation. Warns if any cluster cannot
-    reach the target (due to ``max_added``, ``pool_size``, or specificity gates).
-
-    Parameters
-    ----------
-    adata
-        AnnData with an existing boolean base mask in ``adata.var[base_key]``.
-    base_key
-        Column in ``adata.var`` defining the starting HVG set.
-    groupby
-        Optional ``adata.obs`` cluster/label column (e.g. ``"leiden"`` after
-        your own clustering). When ``None``, runs an internal lightweight
-        Leiden clustering on ``base_key`` without modifying ``adata.obs`` or
-        ``adata.obsm``.
-    method
-        - ``"deficit"`` (default): water-filling max-min top-up — each step
-          adds 1 missing specific marker to the cluster with the lowest current
-          coverage until every cluster reaches ``min_markers_per_cluster`` (or
-          ``max_added`` is reached).
-        - ``"strict"``: water-filling across each cluster's top
-          ``min_markers_per_cluster`` specific markers.
-        - ``"round_robin"``: cycle across clusters adding 1 missing specific
-          marker per cluster per round up to ``max_added`` (default 200 if None).
-    contrast
-        - ``"rest"`` (default): 1-vs-rest Wilcoxon markers.
-        - ``"nearest"``: 1-vs-nearest-sister-cluster markers on the kNN graph
-          (specifically targets closely related subpopulations).
-        - ``"both"``: interleaves nearest-sister and 1-vs-rest markers.
-    min_markers_per_cluster
-        Target minimum number of specific markers per cluster.
-    pool_size
-        Number of top specific markers inspected per cluster.
-    max_added
-        Optional cap on total added genes (``None`` for uncapped).
-    min_logfc, max_padj
-        Fold-change and adjusted p-value gates on Wilcoxon markers.
-    min_in_pct, min_pct_diff, max_out_pct
-        Detection-rate specificity gates: in-cluster fraction >= ``min_in_pct``,
-        ``in_pct - out_pct >= min_pct_diff``, and out-of-cluster fraction <=
-        ``max_out_pct`` (blocks ubiquitous housekeeping genes like Malat1/Ubb).
-    filter_mito, filter_ribo
-        Exclude mitochondrial and ribosomal structural-protein genes from added
-        coverage markers (both default True).
-    min_cluster_cells
-        Ignore clusters with fewer than this many cells.
-    resolution
-        Leiden resolution used only when ``groupby is None``.
-    batch_key
-        Optional ``adata.obs`` batch column. When set with ``groupby``, scores
-        within each batch (absent batches scored 0) and requires passing gates
-        in at least 50% of batches where the cluster is present.
-    key_added
-        Output boolean column name in ``adata.var``. Also writes
-        ``f"{key_added}_added"`` and an HDF5-safe audit table in
-        ``adata.uns["scfair"]["coverage"]["cluster_summary"]``.
-    layer
-        Optional layer with raw counts or non-negative log-normalized expression.
-    random_state
-        Seed for internal PCA/kNN/Leiden when ``groupby is None``.
-    inplace
-        If True, write results to ``adata`` and return ``None``; otherwise
-        return a DataFrame with ``[key_added, f"{key_added}_added"]``.
+    Targets at least ``min_markers_per_cluster`` specific markers per discovered
+    subpopulation using water-filling max-min fairness, detection-rate specificity
+    gates, mito/ribo exclusion, and >=50% cross-batch consistency when
+    ``batch_key`` is provided. Warns if any cluster cannot reach the target.
     """
     if getattr(adata, "isbacked", False):
         raise NotImplementedError(

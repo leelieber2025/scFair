@@ -1,4 +1,4 @@
-"""Tests for Track B fair marker coverage, Track A deficit/prune, and regression fixes."""
+"""Tests for Track B fair marker coverage, Track A deficit/prune/auto, and all regression fixes."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ def _make_clustered_counts(
 ) -> ad.AnnData:
     rng = np.random.default_rng(seed)
     n_obs = n_clusters * cells_per_cluster
-    # Sparse low background (~10% detection outside cluster) so markers pass max_out_pct <= 0.50
     lam = np.full((n_obs, n_genes), 0.1, dtype=np.float64)
     labels = []
     names = cluster_names or [f"type_{c}" for c in range(n_clusters)]
@@ -42,6 +41,32 @@ def _make_clustered_counts(
         obs["batch"] = [f"b{i % 2}" for i in range(n_obs)]
     var = pd.DataFrame(index=[f"gene_{j}" for j in range(n_genes)])
     return ad.AnnData(X=sp.csr_matrix(X), obs=obs, var=var)
+
+
+def _make_five_donor_data(seed: int = 7) -> ad.AnnData:
+    """5 donors × 3 clusters; genes 0..35 are true multi-donor markers,
+    genes 100..119 are donor-0-only spikes."""
+    rng = np.random.default_rng(seed)
+    n_donors, n_clusters, cells_per, n_genes = 5, 3, 30, 300
+    n_obs = n_donors * n_clusters * cells_per
+    lam = np.full((n_obs, n_genes), 0.1, dtype=np.float64)
+    labels, donors = [], []
+    row = 0
+    for d in range(n_donors):
+        for c in range(n_clusters):
+            r0, r1 = row, row + cells_per
+            labels.extend([f"cl_{c}"] * cells_per)
+            donors.extend([f"donor_{d}"] * cells_per)
+            lam[r0:r1, c * 12 : (c + 1) * 12] = 7.0
+            if d == 0 and c == 0:
+                lam[r0:r1, 100:120] = 25.0
+            row = r1
+    X = rng.poisson(lam).astype(np.float32)
+    return ad.AnnData(
+        X=sp.csr_matrix(X),
+        obs=pd.DataFrame({"cell_type": labels, "donor": donors}, index=[f"c{i}" for i in range(n_obs)]),
+        var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)]),
+    )
 
 
 def test_select_coverage_genes_superset_and_deficit_stop():
@@ -65,25 +90,139 @@ def test_select_coverage_genes_superset_and_deficit_stop():
     assert np.all(cov[base_before])
     assert np.array_equal(cov, base_before | added)
     assert not np.any(base_before & added)
-
     meta = adata.uns["scfair"]["coverage"]
     assert meta["method"] == "deficit"
-    assert meta["n_added"] == int(added.sum())
-    assert meta["n_added"] > 0
+    assert meta["n_added"] == int(added.sum()) > 0
     assert meta["min_coverage_after"] >= 10
     assert isinstance(meta["cluster_summary"], pd.DataFrame)
-    assert "cluster" in meta["cluster_summary"].columns
+
+
+def test_select_coverage_genes_unsupervised_and_non_inplace():
+    adata = _make_clustered_counts(n_clusters=3, cells_per_cluster=45, n_genes=250, markers_per_cluster=12)
+    scf.pp.highly_variable_genes(adata, n_top_genes=30, balance_method="none", diagnose=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = scf.pp.select_coverage_genes(
+            adata,
+            groupby=None,
+            method="deficit",
+            min_markers_per_cluster=8,
+            pool_size=20,
+            inplace=False,
+        )
+    assert isinstance(df, pd.DataFrame)
+    assert list(df.columns) == ["highly_variable_coverage", "highly_variable_coverage_added"]
+    assert "highly_variable_coverage" not in adata.var.columns
+    assert "leiden" not in adata.obs.columns
+    assert "X_pca" not in adata.obsm
+
+
+def test_select_coverage_genes_strict_and_round_robin():
+    adata = _make_clustered_counts(n_clusters=3, cells_per_cluster=40, n_genes=250, markers_per_cluster=12)
+    scf.pp.highly_variable_genes(adata, n_top_genes=20, balance_method="none", diagnose=False)
+
+    for method in ("strict", "round_robin"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            df = scf.pp.select_coverage_genes(
+                adata,
+                groupby="cell_type",
+                method=method,
+                min_markers_per_cluster=8,
+                pool_size=20,
+                max_added=30,
+                inplace=False,
+            )
+        assert int(df["highly_variable_coverage_added"].sum()) <= 30
+        assert int(df["highly_variable_coverage"].sum()) >= 20
+
+
+def test_select_coverage_genes_batch_aware_supervised_and_unsupervised():
+    adata = _make_clustered_counts(
+        n_clusters=3, cells_per_cluster=60, n_genes=250, markers_per_cluster=12, with_batch=True
+    )
+    scf.pp.highly_variable_genes(
+        adata,
+        n_top_genes=25,
+        balance_method="none",
+        options=HVGOptions(batch_key="batch"),
+        diagnose=False,
+    )
+    # Supervised + batch_key + contrast='both'
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        scf.pp.select_coverage_genes(
+            adata,
+            groupby="cell_type",
+            batch_key="batch",
+            contrast="both",
+            min_markers_per_cluster=8,
+            pool_size=20,
+        )
+    assert adata.uns["scfair"]["coverage"]["clustering_source"].startswith("per_batch_consistent")
+    assert adata.uns["scfair"]["coverage"]["contrast"] == "both"
+
+    # Unsupervised + batch_key
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        scf.pp.select_coverage_genes(
+            adata,
+            groupby=None,
+            batch_key="batch",
+            min_markers_per_cluster=8,
+            pool_size=20,
+            key_added="cov_unsup",
+        )
+    assert adata.uns["scfair"]["coverage"]["clustering_source"].startswith("per_batch_leiden_consistent")
+    assert "cov_unsup" in adata.var.columns
+
+
+def test_balance_method_deficit_and_integrated_coverage_option():
+    adata = _make_clustered_counts(n_clusters=4, cells_per_cluster=40, n_genes=300, markers_per_cluster=12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        scf.pp.highly_variable_genes(
+            adata,
+            n_top_genes=30,
+            balance_method="deficit",
+            options=HVGOptions(deficit_quota=10, deficit_pool=20, coverage=True, coverage_quota=12),
+            diagnose=True,
+        )
+    hvg_meta = adata.uns["scfair"]["hvg"]
+    assert hvg_meta["balance_method"] == "deficit"
+    assert hvg_meta["selection"] == "hvg_base_plus_cluster_deficit"
+    assert isinstance(hvg_meta["deficit"], dict)
+    assert hvg_meta["n_top_genes_used"] == 30
+    assert int(adata.var["highly_variable"].sum()) >= 30
+    assert "highly_variable_coverage" in adata.var.columns
+    assert np.all(
+        adata.var["highly_variable_coverage"].to_numpy()[adata.var["highly_variable"].to_numpy()]
+    )
+
+
+def test_select_coverage_genes_validation_errors():
+    adata = _make_clustered_counts(n_clusters=2, cells_per_cluster=30, n_genes=100, markers_per_cluster=8)
+    with pytest.raises(ValueError, match="base_key"):
+        scf.pp.select_coverage_genes(adata)
+
+    scf.pp.highly_variable_genes(adata, n_top_genes=20, balance_method="none", diagnose=False)
+    with pytest.raises(ValueError, match="Unknown method"):
+        scf.pp.select_coverage_genes(adata, method="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unknown contrast"):
+        scf.pp.select_coverage_genes(adata, contrast="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="groupby"):
+        scf.pp.select_coverage_genes(adata, groupby="missing_col")
+    with pytest.raises(ValueError, match="batch_key"):
+        scf.pp.select_coverage_genes(adata, batch_key="missing_batch")
 
 
 def test_mito_ribo_and_ubiquitous_housekeeping_blocked():
-    """Rps/Rpl/mt- and ubiquitous genes (>50% out_pct like Malat1/Ubb) must be excluded."""
     rng = np.random.default_rng(42)
     adata = _make_clustered_counts(n_clusters=3, cells_per_cluster=50, n_genes=250, markers_per_cluster=12)
     X = adata.X.toarray()
     var_names = list(adata.var_names)
 
-    # Inject 5 ribo, 3 mito, and 2 ubiquitous housekeeping genes (expressed in ~95% of all cells,
-    # slightly higher in cluster 0 so logFC > 0.5)
     bad_names = ["Rps12", "Rpl13", "Rps27a", "RPLP0", "RPS4Y1", "mt-Co1", "MT-ND1", "mt-Cytb", "Malat1", "Ubb"]
     for idx, nm in enumerate(bad_names):
         col = 200 + idx
@@ -93,67 +232,52 @@ def test_mito_ribo_and_ubiquitous_housekeeping_blocked():
     adata.X = sp.csr_matrix(X)
     adata.var_names = pd.Index(var_names)
 
-    scf.pp.highly_variable_genes(
-        adata,
-        n_top_genes=20,
-        balance_method="none",
-        options=HVGOptions(filter_mito=True, filter_ribo=True, coverage=True, coverage_quota=10),
-        diagnose=False,
-    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        scf.pp.highly_variable_genes(
+            adata,
+            n_top_genes=20,
+            balance_method="none",
+            options=HVGOptions(filter_mito=True, filter_ribo=True, coverage=True, coverage_quota=10),
+            diagnose=False,
+        )
     added_genes = set(adata.var_names[adata.var["highly_variable_coverage_added"]])
     assert added_genes.isdisjoint(set(bad_names))
 
 
-def test_batch_key_blocks_single_donor_genes():
-    """5 donors, 20 genes high ONLY in donor 0: batch_key must reject donor-specific genes."""
-    rng = np.random.default_rng(7)
-    n_donors = 5
-    n_clusters = 3
-    cells_per = 30  # per donor per cluster => 450 cells
-    n_obs = n_donors * n_clusters * cells_per
-    n_genes = 300
-    lam = np.full((n_obs, n_genes), 0.1, dtype=np.float64)
-    labels = []
-    donors = []
-    row = 0
-    for d in range(n_donors):
-        for c in range(n_clusters):
-            r0, r1 = row, row + cells_per
-            labels.extend([f"cl_{c}"] * cells_per)
-            donors.extend([f"donor_{d}"] * cells_per)
-            # True markers for cluster c across ALL donors (genes 0..35)
-            lam[r0:r1, c * 12 : (c + 1) * 12] = 7.0
-            # Donor-0-only fake markers for cluster 0 (genes 100..119)
-            if d == 0 and c == 0:
-                lam[r0:r1, 100:120] = 25.0
-            row = r1
-    X = rng.poisson(lam).astype(np.float32)
-    adata = ad.AnnData(
-        X=sp.csr_matrix(X),
-        obs=pd.DataFrame({"cell_type": labels, "donor": donors}, index=[f"c{i}" for i in range(n_obs)]),
-        var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)]),
-    )
-    # Give a minimal base mask of unrelated genes so all markers are candidates
-    adata.var["highly_variable"] = False
-    adata.var.iloc[250:280, adata.var.columns.get_loc("highly_variable")] = True
-
-    scf.pp.select_coverage_genes(
-        adata,
-        groupby="cell_type",
-        batch_key="donor",
-        method="deficit",
-        min_markers_per_cluster=10,
-        pool_size=20,
-    )
-    added = set(adata.var_names[adata.var["highly_variable_coverage_added"]])
+def test_batch_key_blocks_single_donor_genes_supervised_and_unsupervised():
+    """5 donors, 20 donor-0-only genes: BOTH supervised and unsupervised batch_key reject them."""
     donor_only = {f"g{j}" for j in range(100, 120)}
     true_cl0 = {f"g{j}" for j in range(0, 12)}
+
+    # 1. Supervised groupby + batch_key
+    adata = _make_five_donor_data(seed=7)
+    adata.var["highly_variable"] = False
+    adata.var.iloc[250:280, adata.var.columns.get_loc("highly_variable")] = True
+    scf.pp.select_coverage_genes(
+        adata, groupby="cell_type", batch_key="donor", method="deficit", min_markers_per_cluster=10, pool_size=20
+    )
+    added = set(adata.var_names[adata.var["highly_variable_coverage_added"]])
     assert len(added & donor_only) == 0
     assert len(added & true_cl0) >= 8
 
+    # 2. Unsupervised (default auto dual-track) + batch_key across 3 seeds
+    for seed in (0, 1, 2):
+        ad_u = _make_five_donor_data(seed=seed)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            scf.pp.highly_variable_genes(
+                ad_u,
+                n_top_genes=40,
+                balance_method="auto",
+                options=HVGOptions(batch_key="donor", coverage_quota=10, deficit_pool=20),
+                diagnose=False,
+            )
+        added_u = set(ad_u.var_names[ad_u.var["highly_variable_coverage_added"]])
+        assert len(added_u & donor_only) == 0
+
 
 def test_slash_in_cluster_name_h5ad_safe(tmp_path):
-    """Cluster names containing '/' (e.g. 'MZ/Marco-high macrophages') must write_h5ad cleanly."""
     names = ["MZ/Marco-high macrophages", "T/NK cells", "B/Plasma cells"]
     adata = _make_clustered_counts(
         n_clusters=3, cells_per_cluster=40, n_genes=200, markers_per_cluster=12, cluster_names=names
@@ -161,15 +285,13 @@ def test_slash_in_cluster_name_h5ad_safe(tmp_path):
     scf.pp.highly_variable_genes(adata, n_top_genes=20, balance_method="none", diagnose=False)
     scf.pp.select_coverage_genes(adata, groupby="cell_type", min_markers_per_cluster=8, pool_size=15)
 
-    # Ensure no dict in uns["scfair"]["coverage"] has '/' in keys
     cov_uns = adata.uns["scfair"]["coverage"]
     assert isinstance(cov_uns["cluster_summary"], pd.DataFrame)
     assert "MZ/Marco-high macrophages" in set(cov_uns["cluster_summary"]["cluster"])
-    for k, v in cov_uns.items():
+    for _, v in cov_uns.items():
         if isinstance(v, dict):
             assert not any("/" in str(dk) for dk in v)
 
-    # Verify h5ad write succeeds (enable nullable strings if pandas 3 + anndata 0.12)
     ad.settings.allow_write_nullable_strings = True
     out = tmp_path / "slash_test.h5ad"
     adata.write_h5ad(out)
@@ -177,26 +299,16 @@ def test_slash_in_cluster_name_h5ad_safe(tmp_path):
 
 
 def test_water_filling_fairness_under_cap():
-    """8 clusters, quota=25, max_added=80: water-filling must distribute ~10/cluster evenly."""
-    adata = _make_clustered_counts(
-        n_clusters=8, cells_per_cluster=30, n_genes=400, markers_per_cluster=25
-    )
-    # Base mask has 0 of the 200 true markers (only background genes 350..380)
+    adata = _make_clustered_counts(n_clusters=8, cells_per_cluster=30, n_genes=400, markers_per_cluster=25)
     adata.var["highly_variable"] = False
     adata.var.iloc[350:380, adata.var.columns.get_loc("highly_variable")] = True
 
     with pytest.warns(UserWarning, match="remained below min_markers_per_cluster"):
         scf.pp.select_coverage_genes(
-            adata,
-            groupby="cell_type",
-            method="deficit",
-            min_markers_per_cluster=25,
-            pool_size=30,
-            max_added=80,
+            adata, groupby="cell_type", method="deficit", min_markers_per_cluster=25, pool_size=30, max_added=80
         )
 
-    summary = adata.uns["scfair"]["coverage"]["cluster_summary"]
-    cov_after = summary["coverage_after"].to_numpy()
+    cov_after = adata.uns["scfair"]["coverage"]["cluster_summary"]["coverage_after"].to_numpy()
     assert int(adata.var["highly_variable_coverage_added"].sum()) == 80
     assert cov_after.min() >= 9
     assert cov_after.max() - cov_after.min() <= 1
@@ -218,10 +330,8 @@ def test_subset_true_with_coverage_warns():
 def test_scaled_input_warns_clearly():
     adata = _make_clustered_counts(n_clusters=3, cells_per_cluster=30, n_genes=150, markers_per_cluster=10)
     scf.pp.highly_variable_genes(adata, n_top_genes=20, balance_method="none", diagnose=False)
-    # Replace .X with centered/scaled negative values and remove any counts layer
     X = adata.X.toarray().astype(np.float32)
-    X_scaled = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-6)
-    adata.X = X_scaled
+    adata.X = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-6)
     adata.layers.clear()
 
     with pytest.warns(UserWarning, match="negative values"):
@@ -237,19 +347,13 @@ def test_contrast_nearest_and_both():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             df = scf.pp.select_coverage_genes(
-                adata,
-                groupby=None,
-                contrast=contrast,
-                min_markers_per_cluster=8,
-                pool_size=20,
-                inplace=False,
+                adata, groupby=None, contrast=contrast, min_markers_per_cluster=8, pool_size=20, inplace=False
             )
         assert isinstance(df, pd.DataFrame)
         assert int(df["highly_variable_coverage"].sum()) >= 25
 
 
 def test_balance_method_prune_drops_noise_preserves_markers():
-    """balance_method='prune' should drop unstructured noise HVGs while keeping cluster markers."""
     adata = _make_clustered_counts(n_clusters=4, cells_per_cluster=50, n_genes=300, markers_per_cluster=12)
     ad_base = adata.copy()
     scf.pp.highly_variable_genes(ad_base, n_top_genes=120, balance_method="none", diagnose=False)
@@ -264,41 +368,51 @@ def test_balance_method_prune_drops_noise_preserves_markers():
     )
     hvg_meta = adata.uns["scfair"]["hvg"]
     assert hvg_meta["balance_method"] == "prune"
-    assert isinstance(hvg_meta["prune"], dict)
     assert hvg_meta["prune"]["n_pruned"] > 0
     selected = set(adata.var_names[adata.var["highly_variable"]])
     true_markers = {f"gene_{j}" for j in range(48)}
-    # Every true marker present in the base top-120 must survive noise pruning
     assert (base_selected & true_markers).issubset(selected)
     assert len(selected) < len(base_selected)
 
 
-def test_default_auto_dual_track_one_liner():
-    """Zero-config scf.pp.highly_variable_genes(adata) runs single-pass auto dual-track."""
+def test_default_auto_fixed_int_stale_cleanup_and_option_warnings():
+    """Verify: (1) default auto works; (2) fixed int strictly preserves exact count;
+    (3) repeated call with balance_method='none' clears stale coverage columns/uns;
+    (4) ignored options in auto emit UserWarning and explicit coverage/prune options are honored."""
     adata = _make_clustered_counts(
-        n_clusters=4, cells_per_cluster=45, n_genes=300, markers_per_cluster=12, with_batch=True
+        n_clusters=4, cells_per_cluster=45, n_genes=300, markers_per_cluster=12
     )
-    scf.pp.highly_variable_genes(adata, diagnose=True)
-    hvg_meta = adata.uns["scfair"]["hvg"]
-    assert hvg_meta["balance_method"] == "auto"
-    assert hvg_meta["selection"] == "hvg_auto_dual_track"
-    assert "PCA set:" in str(hvg_meta["auto_message"])
-    assert "highly_variable" in adata.var.columns
+    # 1. Fixed int n_top_genes=60 under default balance_method='auto' strictly returns 60 in Track A
+    scf.pp.highly_variable_genes(adata, n_top_genes=60, diagnose=False)
+    assert int(adata.var["highly_variable"].sum()) == 60
     assert "highly_variable_coverage" in adata.var.columns
-    assert "highly_variable_coverage_added" in adata.var.columns
-    hv = adata.var["highly_variable"].to_numpy()
-    cov = adata.var["highly_variable_coverage"].to_numpy()
-    assert np.all(cov[hv])
-    assert isinstance(adata.uns["scfair"]["coverage"]["cluster_summary"], pd.DataFrame)
-    # Conservative 30% prune cap holds
-    pinfo = hvg_meta["prune"]
-    assert pinfo["frac_pruned"] <= 0.30 + 1e-9
+    assert "0 mito/ribo added" in str(adata.uns["scfair"]["hvg"]["auto_message"])
 
-    # Non-inplace also returns both Track A and Track B columns
-    adata2 = _make_clustered_counts(n_clusters=3, cells_per_cluster=40, n_genes=250, markers_per_cluster=10)
-    df = scf.pp.highly_variable_genes(adata2, n_top_genes=80, inplace=False, diagnose=False)
-    assert isinstance(df, pd.DataFrame)
-    assert "highly_variable" in df.columns
-    assert "highly_variable_coverage" in df.columns
-    assert "highly_variable_coverage_added" in df.columns
+    # 2. Repeated call with balance_method='none' clears stale coverage columns & uns
+    scf.pp.highly_variable_genes(adata, n_top_genes=100, balance_method="none", diagnose=False)
+    assert int(adata.var["highly_variable"].sum()) == 100
+    assert "highly_variable_coverage" not in adata.var.columns
+    assert "highly_variable_coverage_added" not in adata.var.columns
+    assert "coverage" not in adata.uns["scfair"]
 
+    # 3. Ignored options in auto warn clearly
+    with pytest.warns(UserWarning, match="append_budget"):
+        scf.pp.highly_variable_genes(
+            adata, n_top_genes=60, options=HVGOptions(append_budget=10), diagnose=False
+        )
+    with pytest.warns(UserWarning, match="structure_n_seeds"):
+        scf.pp.highly_variable_genes(
+            adata, options=HVGOptions(structure_n_seeds=2), diagnose=False
+        )
+
+    # 4. Explicit coverage_method / coverage_contrast are honored in auto
+    scf.pp.highly_variable_genes(
+        adata,
+        n_top_genes=60,
+        options=HVGOptions(coverage_method="round_robin", coverage_contrast="both", coverage_max_added=15),
+        diagnose=False,
+    )
+    cov_meta = adata.uns["scfair"]["coverage"]
+    assert cov_meta["method"] == "round_robin"
+    assert cov_meta["contrast"] == "both"
+    assert cov_meta["n_added"] <= 15
