@@ -254,8 +254,17 @@ def _prune_from_context(
             _morans_i_and_z_sparse(sub_b_log[:, valid_base].X, sub_b_graph.obsp["connectivities"])[1]
             for _, sub_b_log, sub_b_graph in batch_graphs
         ]
-        Z_series = pd.Series(np.nanmedian(np.vstack(z_list), axis=0), index=valid_base)
-        mode_tag = f"per_batch_median({len(z_list)})"
+        z_mat = np.vstack(z_list)
+        n_fin = np.sum(np.isfinite(z_mat), axis=0)
+        z_stouffer = np.where(
+            n_fin > 0, np.nansum(z_mat, axis=0) / np.sqrt(np.maximum(n_fin, 1.0)), -np.inf
+        )
+        z_max = np.where(n_fin > 0, np.nanmax(z_mat, axis=0), -np.inf)
+        # Keep if combined Stouffer Z passes (no sample-size shrinkage from splitting
+        # into batches) OR if any batch has clear local structure (preserves
+        # donor-restricted / disease-specific cell types).
+        Z_series = pd.Series(np.maximum(z_stouffer, z_max), index=valid_base)
+        mode_tag = f"per_batch_stouffer_max({len(z_list)})"
     elif pooled_graph is not None:
         _, z_all = _morans_i_and_z_sparse(
             ad_log[:, valid_base].X, pooled_graph.obsp["connectivities"]
@@ -526,6 +535,69 @@ def _rank_specific_markers_single(
     return merged, cluster_sizes
 
 
+def _match_clusters_across_batches(
+    per_batch_mk: list[tuple[str, dict[str, list[str]], dict[str, int], dict[str, np.ndarray]]],
+    *,
+    min_jaccard: float = 0.20,
+    min_shared: int = 3,
+    min_centroid_corr: float = 0.50,
+    top_k: int = 50,
+) -> list[list[tuple[str, str, list[str], int]]]:
+    """Group matching clusters across different batches by marker overlap OR HVG centroid correlation.
+
+    Using HVG centroid Pearson correlation in addition to marker Jaccard ensures
+    that a cluster with a strong batch-specific gene spike still matches its true
+    counterpart in other batches (so batch-only genes are filtered out), while a
+    genuinely donor/disease-specific cell type remains unmatched and gets flagged
+    ``single_batch_only=True``.
+    """
+    nodes: list[tuple[str, str, list[str], int, set[str], np.ndarray]] = []
+    for bv, mk_b, cs_b, cent_b in per_batch_mk:
+        for cl, glist in mk_b.items():
+            vec = cent_b[cl]
+            v_c = vec - float(np.mean(vec))
+            norm = float(np.linalg.norm(v_c))
+            v_unit = v_c / norm if norm > 1e-12 else np.zeros_like(v_c)
+            nodes.append((bv, cl, glist, int(cs_b.get(cl, 0)), set(glist[:top_k]), v_unit))
+    n = len(nodes)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[rx] = ry
+
+    for i in range(n):
+        bi, _, _, _, si, vi = nodes[i]
+        for j in range(i + 1, n):
+            bj, _, _, _, sj, vj = nodes[j]
+            if bi == bj:
+                continue
+            matched = False
+            if si and sj:
+                inter = len(si & sj)
+                if inter >= min_shared:
+                    union_sz = len(si | sj)
+                    if union_sz > 0 and (inter / union_sz) >= min_jaccard:
+                        matched = True
+            if not matched and vi.size > 0 and vj.size == vi.size:
+                if float(np.dot(vi, vj)) >= min_centroid_corr:
+                    matched = True
+            if matched:
+                _union(i, j)
+
+    comps: dict[int, list[tuple[str, str, list[str], int]]] = {}
+    for i, (bv, cl, glist, sz, _, _) in enumerate(nodes):
+        comps.setdefault(_find(i), []).append((bv, cl, glist, sz))
+    return list(comps.values())
+
+
 def _rank_markers_from_context(
     ad_log: ad.AnnData,
     valid_base: list[str],
@@ -545,15 +617,18 @@ def _rank_markers_from_context(
     min_cluster_cells: int = 10,
     resolution: float = 1.0,
     random_state: int = 0,
-) -> tuple[dict[str, list[str]], dict[str, int], str]:
-    """Single source of truth for marker ranking across all modes (pooled/batched, supervised/unsupervised).
+) -> tuple[dict[str, list[str]], dict[str, int], dict[str, int], str]:
+    """Single source of truth for marker ranking across all modes.
 
-    - ``batch_key`` + ``groupby``: calls ``_rank_specific_markers_single`` per batch (honoring
-      ``contrast``!) and requires each gene to pass in >= 50% of batches where that cluster
-      is present (absent batches scored 0).
-    - ``batch_key`` + unsupervised (``groupby=None``): runs Leiden per batch on reused batch
-      graphs, calls ``_rank_specific_markers_single`` per batch, and requires each candidate
-      gene to pass in >= 50% of active batches (blocking single-donor genes!).
+    Returns ``(cluster_markers, cluster_sizes, cluster_n_batches, mode_tag)``.
+
+    Batch-consistency rules:
+    - ``nb == 1`` (single-batch-only / donor-unique cell type): markers are KEPT
+      and flagged as ``single_batch_only=True`` in ``cluster_summary`` (with a
+      warning) so disease-specific / rare donor types are not silently dropped.
+    - ``nb == 2``: requires passing in BOTH batches (2/2) to block 1-batch artifacts.
+    - ``nb >= 3``: requires passing in at least ``ceil(nb / 2)`` of the ``nb``
+      batches where that (matched) cluster is present.
     """
     rank_kw = dict(
         contrast=contrast,
@@ -576,7 +651,6 @@ def _rank_markers_from_context(
             labels_all = ad_log.obs[groupby].astype(str).to_numpy()
             vc_all = pd.Series(labels_all).value_counts()
             n_batches_present: dict[str, int] = {}
-            # cluster -> gene -> list of rank-scores (higher = better rank in batch)
             per_cl_ranks: dict[str, dict[str, list[float]]] = {}
             n_batches_used = 0
             for _, sub_b_log, sub_b_graph in batch_graphs:
@@ -590,31 +664,31 @@ def _rank_markers_from_context(
                     n_batches_present[grp] = n_batches_present.get(grp, 0) + 1
                     gmap = per_cl_ranks.setdefault(grp, {})
                     for rank_idx, nm in enumerate(glist):
-                        # Normalized rank score in (0, 1]
                         gmap.setdefault(nm, []).append(float(pool_size - rank_idx) / float(pool_size))
 
             if n_batches_used > 0:
                 out: dict[str, list[str]] = {}
                 cluster_sizes = {grp: int(vc_all.get(grp, 0)) for grp in n_batches_present}
+                cluster_nb = dict(n_batches_present)
                 for grp, nb in n_batches_present.items():
-                    min_pass = math.ceil(nb / 2.0)
+                    min_pass = 2 if nb == 2 else math.ceil(nb / 2.0)
                     gmap = per_cl_ranks.get(grp, {})
                     scored: list[tuple[float, str]] = []
                     for nm, scores in gmap.items():
                         if len(scores) < min_pass:
                             continue
-                        # Pad absent batches with 0.0 before taking median
                         full_scores = scores + [0.0] * max(0, nb - len(scores))
                         scored.append((float(np.median(full_scores)), nm))
                     scored.sort(key=lambda x: (-x[0], x[1]))
                     out[grp] = [nm for _, nm in scored[: int(pool_size)]]
-                return out, cluster_sizes, f"per_batch_consistent({n_batches_used})"
+                return out, cluster_sizes, cluster_nb, f"per_batch_consistent({n_batches_used})"
         else:
-            # Unsupervised + batch_key: cluster & rank per batch, then enforce
-            # cross-batch consistency (>= 50% of active batches) so single-donor
-            # genes can NEVER leak into coverage!
-            per_batch_mk: list[tuple[str, dict[str, list[str]], dict[str, int]]] = []
-            gene_batch_presence: dict[str, set[str]] = {}
+            # Unsupervised + batch_key: cluster & rank per batch, match clusters across
+            # batches by marker Jaccard overlap, then apply batch-consistency WITHIN
+            # each matched cell type (so 1/5 or 2/5 donor-specific types are preserved!).
+            per_batch_mk: list[
+                tuple[str, dict[str, list[str]], dict[str, int], dict[str, np.ndarray]]
+            ] = []
             for bv, sub_b_log, sub_b_graph in batch_graphs:
                 sc.tl.leiden(
                     sub_b_graph,
@@ -628,25 +702,55 @@ def _rank_markers_from_context(
                 W_b = sub_b_graph.obsp["connectivities"] if contrast in ("nearest", "both") else None
                 mk_b, cs_b = _rank_specific_markers_single(sub_b_log, lbl_b, W=W_b, **rank_kw)
                 if mk_b:
-                    per_batch_mk.append((bv, mk_b, cs_b))
-                    for glist in mk_b.values():
-                        for nm in glist:
-                            gene_batch_presence.setdefault(nm, set()).add(bv)
+                    X_base = sub_b_log[:, valid_base].X
+                    if sp.issparse(X_base):
+                        X_base = X_base.tocsr()
+                    cent_b: dict[str, np.ndarray] = {}
+                    for cl in mk_b:
+                        cmask = lbl_b == cl
+                        if sp.issparse(X_base):
+                            cent_b[cl] = np.asarray(X_base[cmask].mean(axis=0)).ravel()
+                        else:
+                            cent_b[cl] = np.asarray(X_base[cmask]).mean(axis=0).ravel()
+                    per_batch_mk.append((bv, mk_b, cs_b, cent_b))
 
             n_b_used = len(per_batch_mk)
             if n_b_used > 0:
-                min_batches_gene = math.ceil(n_b_used / 2.0)
-                consistent_genes = {
-                    nm for nm, bset in gene_batch_presence.items() if len(bset) >= min_batches_gene
-                }
+                comps = _match_clusters_across_batches(per_batch_mk)
                 out_u: dict[str, list[str]] = {}
                 sizes_u: dict[str, int] = {}
-                for bv, mk_b, cs_b in per_batch_mk:
-                    for cl, glist in mk_b.items():
-                        key = f"{bv}:{cl}"
-                        out_u[key] = [g for g in glist if g in consistent_genes]
-                        sizes_u[key] = cs_b.get(cl, 0)
-                return out_u, sizes_u, f"per_batch_leiden_consistent({n_b_used})"
+                nb_u: dict[str, int] = {}
+                for comp_idx, comp in enumerate(comps):
+                    comp_batches = sorted({bv for bv, _, _, _ in comp})
+                    nb = len(comp_batches)
+                    min_pass = 1 if nb == 1 else (2 if nb == 2 else math.ceil(nb / 2.0))
+                    # Aggregate per-batch best rank score per gene within this matched type
+                    # (deduplicated per batch so a split cluster in one batch counts once)
+                    gene_batch_scores: dict[str, dict[str, float]] = {}
+                    total_cells = 0
+                    for bv, _, glist, sz in comp:
+                        total_cells += sz
+                        for rank_idx, nm in enumerate(glist):
+                            sc_v = float(pool_size - rank_idx) / float(pool_size)
+                            bmap = gene_batch_scores.setdefault(nm, {})
+                            if sc_v > bmap.get(bv, -1.0):
+                                bmap[bv] = sc_v
+                    scored_u: list[tuple[float, str]] = []
+                    for nm, bmap in gene_batch_scores.items():
+                        if len(bmap) < min_pass:
+                            continue
+                        vals = list(bmap.values()) + [0.0] * max(0, nb - len(bmap))
+                        scored_u.append((float(np.median(vals)), nm))
+                    scored_u.sort(key=lambda x: (-x[0], x[1]))
+                    key = (
+                        f"{comp[0][0]}:{comp[0][1]}"
+                        if len(comp) == 1
+                        else f"matched_{comp_idx}({nb}b)"
+                    )
+                    out_u[key] = [nm for _, nm in scored_u[: int(pool_size)]]
+                    sizes_u[key] = total_cells
+                    nb_u[key] = nb
+                return out_u, sizes_u, nb_u, f"per_batch_matched({n_b_used})"
 
     # Pooled path (no batch_key, or fallback when batches are too small)
     W_all = pooled_graph.obsp["connectivities"] if pooled_graph is not None else None
@@ -655,7 +759,7 @@ def _rank_markers_from_context(
         tag = f"groupby:{groupby}" if batch_key is None else "pooled_fallback_small_batches"
     else:
         if pooled_graph is None:
-            return {}, {}, "too_few_cells"
+            return {}, {}, {}, "too_few_cells"
         sc.tl.leiden(
             pooled_graph,
             resolution=float(resolution),
@@ -668,7 +772,8 @@ def _rank_markers_from_context(
         tag = "internal_leiden" if batch_key is None else "pooled_fallback_small_batches"
 
     mk, cs = _rank_specific_markers_single(ad_log, labels, W=W_all, **rank_kw)
-    return mk, cs, tag
+    nb_default = {c: 0 for c in mk}
+    return mk, cs, nb_default, tag
 
 
 def _select_from_cluster_markers(
@@ -676,6 +781,7 @@ def _select_from_cluster_markers(
     cluster_markers: dict[str, list[str]],
     cluster_sizes: dict[str, int],
     *,
+    cluster_n_batches: dict[str, int] | None = None,
     method: CoverageMethod = "deficit",
     min_markers_per_cluster: int = 25,
     pool_size: int = 50,
@@ -788,10 +894,13 @@ def _select_from_cluster_markers(
                 f"Unknown coverage method={method!r}. Use 'deficit', 'strict', or 'round_robin'."
             )
 
+    nb_map = cluster_n_batches or {}
     summary_rows = [
         {
             "cluster": str(c),
             "n_cells": int(cluster_sizes.get(c, 0)),
+            "n_batches_supported": int(nb_map.get(c, 0)),
+            "single_batch_only": bool(nb_map.get(c, 0) == 1),
             "n_candidates": int(len(pools[c])),
             "coverage_before": int(cov_before[c]),
             "coverage_after": int(cov_curr[c]),
@@ -805,6 +914,8 @@ def _select_from_cluster_markers(
         columns=[
             "cluster",
             "n_cells",
+            "n_batches_supported",
+            "single_batch_only",
             "n_candidates",
             "coverage_before",
             "coverage_after",
@@ -812,6 +923,7 @@ def _select_from_cluster_markers(
             "deficit_remaining",
         ],
     )
+    n_single_batch = int(sum(1 for c in pools if nb_map.get(c, 0) == 1))
 
     n_deprived_before = int(sum(v < quota for v in cov_before.values()))
     n_deprived_after = int(sum(v < quota for v in cov_curr.values()))
@@ -825,6 +937,7 @@ def _select_from_cluster_markers(
         "n_added": len(added),
         "n_total": len(base_genes) + len(added),
         "n_clusters": len(pools),
+        "n_single_batch_clusters": n_single_batch,
         "n_clusters_deprived_before": n_deprived_before,
         "n_clusters_deprived_after": n_deprived_after,
         "min_coverage_before": min(cov_before.values()) if cov_before else None,
@@ -870,6 +983,15 @@ def _finalize_coverage_info(
     info["min_cluster_cells"] = int(min_cluster_cells)
     info["batch_key"] = batch_key
     info["groupby"] = groupby
+    if batch_key is not None and int(info.get("n_single_batch_clusters") or 0) > 0:
+        warnings.warn(
+            f"{info['n_single_batch_clusters']} cluster(s) appeared in only 1 batch; "
+            "their markers were kept and flagged with single_batch_only=True in "
+            "uns['scfair']['coverage']['cluster_summary'] for review (could be a "
+            "donor/disease-specific cell type or a batch effect).",
+            UserWarning,
+            stacklevel=4,
+        )
     if (
         warn_unmet
         and info["method"] in ("deficit", "strict")
@@ -951,7 +1073,7 @@ def _augment_deficit_genes(
     else:
         ctx = {"batch_graphs": [], "pooled_graph": None}
 
-    cluster_markers, cluster_sizes, mode_tag = _rank_markers_from_context(
+    cluster_markers, cluster_sizes, cluster_nb, mode_tag = _rank_markers_from_context(
         ad_log,
         valid_base,
         ctx,
@@ -975,6 +1097,7 @@ def _augment_deficit_genes(
         base_str,
         cluster_markers,
         cluster_sizes,
+        cluster_n_batches=cluster_nb,
         method=method,
         min_markers_per_cluster=min_markers_per_cluster,
         pool_size=pool_size,
@@ -1083,7 +1206,7 @@ def _run_auto_dual_track(
         kept_pca = list(valid_base)
         prune_info = None
 
-    cluster_markers, cluster_sizes, mode_tag = _rank_markers_from_context(
+    cluster_markers, cluster_sizes, cluster_nb, mode_tag = _rank_markers_from_context(
         ad_log,
         valid_base,
         ctx,
@@ -1107,6 +1230,7 @@ def _run_auto_dual_track(
         kept_pca,
         cluster_markers,
         cluster_sizes,
+        cluster_n_batches=cluster_nb,
         method=coverage_method,
         min_markers_per_cluster=int(coverage_quota),
         pool_size=int(coverage_pool),

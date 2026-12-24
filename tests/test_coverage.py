@@ -174,7 +174,7 @@ def test_select_coverage_genes_batch_aware_supervised_and_unsupervised():
             pool_size=20,
             key_added="cov_unsup",
         )
-    assert adata.uns["scfair"]["coverage"]["clustering_source"].startswith("per_batch_leiden_consistent")
+    assert adata.uns["scfair"]["coverage"]["clustering_source"].startswith("per_batch_matched")
     assert "cov_unsup" in adata.var.columns
 
 
@@ -292,7 +292,8 @@ def test_slash_in_cluster_name_h5ad_safe(tmp_path):
         if isinstance(v, dict):
             assert not any("/" in str(dk) for dk in v)
 
-    ad.settings.allow_write_nullable_strings = True
+    if hasattr(ad, "settings") and hasattr(ad.settings, "allow_write_nullable_strings"):
+        ad.settings.allow_write_nullable_strings = True
     out = tmp_path / "slash_test.h5ad"
     adata.write_h5ad(out)
     assert out.exists()
@@ -416,3 +417,146 @@ def test_default_auto_fixed_int_stale_cleanup_and_option_warnings():
     assert cov_meta["method"] == "round_robin"
     assert cov_meta["contrast"] == "both"
     assert cov_meta["n_added"] <= 15
+
+
+def test_donor_restricted_cell_type_preserved_and_flagged():
+    """Cell type present in only 1/5 or 2/5 donors keeps its markers (1/5 flagged single_batch_only)."""
+    for n_present in (1, 2):
+        rng = np.random.default_rng(10 + n_present)
+        n_donors, cells_per, n_genes = 5, 30, 300
+        rows_X, labels, donors = [], [], []
+        for d in range(n_donors):
+            # 2 shared types in all 5 donors (markers 0..14 and 15..29)
+            for c in range(2):
+                lam = np.full((cells_per, n_genes), 0.1)
+                lam[:, c * 15 : (c + 1) * 15] = 8.0
+                rows_X.append(rng.poisson(lam))
+                labels.extend([f"shared_{c}"] * cells_per)
+                donors.extend([f"donor_{d}"] * cells_per)
+            # 1 rare/disease type ONLY in first `n_present` donors (markers 60..74)
+            if d < n_present:
+                lam = np.full((cells_per, n_genes), 0.1)
+                lam[:, 60:75] = 9.0
+                rows_X.append(rng.poisson(lam))
+                labels.extend(["disease_only"] * cells_per)
+                donors.extend([f"donor_{d}"] * cells_per)
+        X = np.vstack(rows_X).astype(np.float32)
+        adata = ad.AnnData(
+            X=sp.csr_matrix(X),
+            obs=pd.DataFrame({"cell_type": labels, "donor": donors}, index=[f"c{i}" for i in range(X.shape[0])]),
+            var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)]),
+        )
+        # Base mask has shared markers + background, missing most of disease_only (60..74)
+        adata.var["highly_variable"] = False
+        adata.var.iloc[0:30, adata.var.columns.get_loc("highly_variable")] = True
+        adata.var.iloc[60:63, adata.var.columns.get_loc("highly_variable")] = True
+
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            scf.pp.select_coverage_genes(
+                adata,
+                groupby=None,
+                batch_key="donor",
+                method="deficit",
+                min_markers_per_cluster=12,
+                pool_size=25,
+            )
+        cov_set = set(adata.var_names[adata.var["highly_variable_coverage"]])
+        disease_markers = {f"g{j}" for j in range(60, 75)}
+        assert len(cov_set & disease_markers) >= 10
+        summary = adata.uns["scfair"]["coverage"]["cluster_summary"]
+        if n_present == 1:
+            assert bool(summary["single_batch_only"].any())
+            assert any("single_batch_only" in str(w.message) for w in rec)
+        else:
+            assert not bool(summary["single_batch_only"].any())
+
+
+def test_two_batches_requires_both_batches():
+    """With exactly 2 batches, a 1-batch-only artifact gene must be rejected (requires 2/2)."""
+    rng = np.random.default_rng(99)
+    n_donors, n_clusters, cells_per, n_genes = 2, 3, 35, 250
+    n_obs = n_donors * n_clusters * cells_per
+    lam = np.full((n_obs, n_genes), 0.1)
+    labels, donors = [], []
+    row = 0
+    for d in range(n_donors):
+        for c in range(n_clusters):
+            r0, r1 = row, row + cells_per
+            labels.extend([f"cl_{c}"] * cells_per)
+            donors.extend([f"b{d}"] * cells_per)
+            lam[r0:r1, c * 12 : (c + 1) * 12] = 8.0
+            if d == 0 and c == 0:
+                lam[r0:r1, 100:120] = 25.0  # batch-0-only artifact
+            row = r1
+    adata = ad.AnnData(
+        X=sp.csr_matrix(rng.poisson(lam).astype(np.float32)),
+        obs=pd.DataFrame({"cell_type": labels, "batch": donors}, index=[f"c{i}" for i in range(n_obs)]),
+        var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)]),
+    )
+    adata.var["highly_variable"] = False
+    adata.var.iloc[200:230, adata.var.columns.get_loc("highly_variable")] = True
+
+    scf.pp.select_coverage_genes(
+        adata, groupby="cell_type", batch_key="batch", min_markers_per_cluster=10, pool_size=20
+    )
+    added = set(adata.var_names[adata.var["highly_variable_coverage_added"]])
+    assert len(added & {f"g{j}" for j in range(100, 120)}) == 0
+
+
+def test_batch_prune_stouffer_max_preserves_donor_restricted_type():
+    """Stouffer+Max batch pruning preserves markers of a cell type present in only 2/5 donors."""
+    rng = np.random.default_rng(123)
+    n_donors, cells_per, n_genes = 5, 35, 300
+    rows_X, donors = [], []
+    for d in range(n_donors):
+        for c in range(2):
+            lam = np.full((cells_per, n_genes), 0.1)
+            lam[:, c * 15 : (c + 1) * 15] = 8.0
+            rows_X.append(rng.poisson(lam))
+            donors.extend([f"d{d}"] * cells_per)
+        if d < 2:
+            lam = np.full((cells_per, n_genes), 0.1)
+            lam[:, 60:75] = 9.0
+            rows_X.append(rng.poisson(lam))
+            donors.extend([f"d{d}"] * cells_per)
+    X = np.vstack(rows_X).astype(np.float32)
+    adata = ad.AnnData(
+        X=sp.csr_matrix(X),
+        obs=pd.DataFrame({"donor": donors}, index=[f"c{i}" for i in range(X.shape[0])]),
+        var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)]),
+    )
+    # Force all 15 rare-type markers into base_genes alongside 100 noise genes
+    base = [f"g{j}" for j in range(0, 30)] + [f"g{j}" for j in range(60, 75)] + [f"g{j}" for j in range(150, 250)]
+    from scfair.pp._coverage import _prune_unstructured_hvgs
+
+    kept, info = _prune_unstructured_hvgs(
+        adata, base, min_z=3.0, min_genes=20, batch_key="donor", random_state=0
+    )
+    assert info["mode"].startswith("per_batch_stouffer_max")
+    assert info["n_pruned"] > 0
+    rare_markers = {f"g{j}" for j in range(60, 75)}
+    assert rare_markers.issubset(set(kept))
+
+
+def test_filter_mito_ribo_runs_before_prune_no_refill_of_noise():
+    """When filter_mito/ribo=True with balance_method='prune', pruned noise genes must not be refilled."""
+    adata = _make_clustered_counts(n_clusters=4, cells_per_cluster=45, n_genes=300, markers_per_cluster=12)
+    var_names = list(adata.var_names)
+    var_names[5] = "MT-CO1"
+    var_names[6] = "RPL13"
+    adata.var_names = pd.Index(var_names)
+
+    scf.pp.highly_variable_genes(
+        adata,
+        n_top_genes=120,
+        balance_method="prune",
+        options=HVGOptions(prune_min_z=3.0, prune_min_genes=20, filter_mito=True, filter_ribo=True),
+        diagnose=False,
+    )
+    selected = set(adata.var_names[adata.var["highly_variable"]])
+    assert "MT-CO1" not in selected and "RPL13" not in selected
+    pinfo = adata.uns["scfair"]["hvg"]["prune"]
+    # Final selected count must equal pruned kept count (no post-prune noise refill!)
+    assert len(selected) == pinfo["n_kept"]
+

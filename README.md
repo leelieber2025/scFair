@@ -12,18 +12,19 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21761251.svg)](https://doi.org/10.5281/zenodo.21761251)
 [![bioRxiv](https://img.shields.io/badge/bioRxiv-preprint-b31b1b)](https://www.biorxiv.org/content/10.64898/2026.08.08.743679v1)
 
-**scFair** selects highly variable genes (HVGs) for single-cell RNA-seq. It
-handles two choices most pipelines already make, plus an optional population
-count:
+**scFair** provides **dual-track highly variable gene (HVG) selection** for
+single-cell RNA-seq in a single call, separating clean PCA/clustering geometry
+from fair subpopulation marker coverage:
 
-| Choice | Common default | What scFair does |
-|--------|----------------|------------------|
-| **How many genes (`n`)?** | Fixed `2000` | **`n_top_genes="auto"`** (default) estimates a base size from multi-seed density structure. Pass an int when a protocol already fixes `n`. Auto is slower than a fixed `k`. |
-| **Hard top-`k` cutoff** | Rank globally and keep top-`k` | Default **`append`** keeps the global top-`k` and adds the next `append_budget` genes from the same ranking (`top-(k+m)`). Use `balance_method="none"` for exact top-`k`. |
+| Track | `adata.var` column | What scFair does |
+|-------|--------------------|------------------|
+| **Track A: PCA / clustering HVGs** | `highly_variable` *(Scanpy default)* | Default **`n_top_genes="auto", balance_method="auto"`** runs a single lightweight PCA+kNN pass and conservatively prunes unstructured white-noise HVGs (`Moran Z < 2.0`, max 30% pruned). Pass an integer (e.g. `n_top_genes=2000`) to strictly lock the Track A count. |
+| **Track B: Fair marker coverage** | `highly_variable_coverage` *(superset of Track A)* | Computed in the same pass (or standalone via `scf.pp.select_coverage_genes`). Uses water-filling max-min quotas with detection-rate (`in ≥ 20%`, `diff ≥ 10%`, `out ≤ 50%`), mito/ribo exclusion, and cross-batch matched consistency to retain specific markers for every discovered subpopulation without distorting PCA. |
 
-`append` is a longer same-rank list (`top-(k+m)`), not a rare-subpopulation
-marker method (unlike GiniClust / CellSIUS). Pass `marker_genes` if a type is
-still unresolved.
+Explicit `balance_method` modes remain available: `"auto"` (default dual-track),
+`"none"` (pure top-`k`), `"prune"` (Moran-Z noise pruning), `"deficit"`
+(per-cluster quota inside Track A), and `"append"` (same-rank `top-(k+m)`).
+Use `n_top_genes="structure"` for the 3D-density structure estimator.
 
 Optional: **`estimate_n_populations`** counts populations from a 3D density
 field after `sc.pp.neighbors`. It works best on well-separated data with up to
@@ -65,19 +66,30 @@ sc.pp.neighbors(adata)
 sc.tl.leiden(adata, flavor="igraph", n_iterations=2, directed=False)
 ```
 
-Default path: structure auto-`n` + same-rank **append**. Auto runs extra
-multi-seed graph builds and is slower than a fixed `k`. Read
-`adata.uns["scfair"]["hvg"]["auto_message"]` for a one-line summary of the
-chosen base size. Fixed length for a locked protocol:
+Default path: single-pass dual-track **`auto`** (writes both
+`adata.var["highly_variable"]` for PCA/clustering and
+`adata.var["highly_variable_coverage"]` for fair marker coverage, plus an
+HDF5-safe per-cluster audit table in
+`adata.uns["scfair"]["coverage"]["cluster_summary"]`). Read
+`adata.uns["scfair"]["hvg"]["auto_message"]` for a one-line summary.
+
+Locked Track A length (strictly returns 2000 genes in `highly_variable` plus
+Track B coverage):
 
 ```python
 scf.pp.highly_variable_genes(adata, n_top_genes=2000)
 ```
 
-Pure top-`k` (no append tail):
+Pure top-`k` (no pruning, no coverage track):
 
 ```python
 scf.pp.highly_variable_genes(adata, n_top_genes=2000, balance_method="none")
+```
+
+Standalone Track B coverage after your own clustering (e.g. Leiden):
+
+```python
+scf.pp.select_coverage_genes(adata, groupby="leiden", batch_key="donor")
 ```
 
 Population count after neighbors:
@@ -90,7 +102,7 @@ print(est.n_populations, est.confidence)
 
 ## Status
 
-**0.10.7 (Beta).** Import as `import scfair as scf` and use names in
+**1.0.0.** Import as `import scfair as scf` and use names in
 `scfair.__all__` and `scf.pp`. See the
 [API reference](https://scfair.readthedocs.io/en/latest/api/index.html).
 
@@ -121,7 +133,7 @@ If you use scFair in published work, please cite the preprint:
 ```
 
 For the software record, cite the [Zenodo DOI](https://doi.org/10.5281/zenodo.21761251).
-Pin the package version used in the analysis, for example `scfair==0.10.7`.
+Pin the package version used in the analysis, for example `scfair==1.0.0`.
 See `CITATION.cff`.
 
 ## License

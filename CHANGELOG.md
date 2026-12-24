@@ -2,6 +2,53 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.0.0] - 2026-12-24
+
+### Added
+
+- **Dual-track architecture (`balance_method="auto"` default)**:
+  `scf.pp.highly_variable_genes(adata)` now runs a single lightweight PCA+kNN
+  pass to produce two complementary masks:
+  - **Track A (`adata.var["highly_variable"]`)**: conservatively prunes
+    unstructured white-noise HVGs (`Moran Z < 2.0`, capped at 30% pruned,
+    floor 1000) when `n_top_genes="auto"`, and strictly preserves the exact
+    requested count when `n_top_genes` is a fixed integer.
+  - **Track B (`adata.var["highly_variable_coverage"]` +
+    `highly_variable_coverage_added`)**: reuses the same graph to build a
+    fair marker-coverage superset using water-filling max-min quotas,
+    detection-rate specificity gates (`min_in_pct=0.20`, `min_pct_diff=0.10`,
+    `max_out_pct=0.50`), mitochondrial/ribosomal exclusion, and cross-batch
+    matched consistency.
+- **Standalone Track B API (`scf.pp.select_coverage_genes`)**: builds or
+  refines fair marker-coverage sets on top of any base HVG mask, supporting
+  `method` (`"deficit"`, `"strict"`, `"round_robin"`), `contrast` (`"rest"`,
+  `"nearest"`, `"both"`), user-supplied `groupby`, and `batch_key`.
+- **Track A `balance_method="prune"` and `balance_method="deficit"`**:
+  explicit noise-pruning and water-filling per-cluster quota modes.
+- **Cross-batch cluster matching & Stouffer+Max batch pruning**:
+  - Unsupervised `batch_key` matches clusters across batches by marker Jaccard
+    overlap, preserves donor/disease-restricted cell types (flagging
+    `single_batch_only=True` in `cluster_summary` with a warning), requires
+    both batches (2/2) when `n_batches == 2`, and requires ≥50% of matched
+    batches when `n_batches >= 3`.
+  - Batch-aware pruning combines per-batch Z-scores with `max(Stouffer Z, max Z)`
+    so donor-restricted populations are not over-pruned.
+- **HDF5-safe audit table**: `uns["scfair"]["coverage"]["cluster_summary"]`
+  stores per-cluster coverage as a `DataFrame` instead of a dict keyed by
+  cluster names, preventing `write_h5ad` errors when labels contain `'/'`.
+- **Explicit safety warnings**: warns on scaled/negative input without counts,
+  unmet per-cluster quotas, `subset=True` dropping Track B genes, and ignored
+  mode-specific options (`append_budget`, `structure_n_seeds`, `mode`).
+
+### Fixed
+
+- Repeated `highly_variable_genes` calls with non-coverage modes now clear
+  stale `highly_variable_coverage` columns and `uns["scfair"]["coverage"]`.
+- `filter_mito` / `filter_ribo` now run before noise pruning so pruned noise
+  genes are never refilled from the global ranking.
+- `groupby` + `batch_key` now honors `contrast` and scores absent batches as 0
+  instead of ignoring them.
+
 
 
 ## [0.10.7] - 2026-12-21

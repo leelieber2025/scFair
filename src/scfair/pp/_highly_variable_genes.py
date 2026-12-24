@@ -754,10 +754,30 @@ def highly_variable_genes(
 
         # Single unified balance-method dispatch (no duplicated branches)
         assert global_scores is not None
+        pre_filter_info: dict[str, Any] | None = None
+        if method in ("auto", "prune") and (filter_mito or filter_ribo):
+            # Apply mito/ribo filtering BEFORE noise pruning so refilling from
+            # global rank never pulls pruned noise genes back into the list.
+            _raw_base = _top_genes_from_scores(global_scores, target_k)
+            _clean_base, pre_filter_info = _apply_gene_filters(
+                _raw_base,
+                adata.var_names,
+                filter_mito=filter_mito,
+                filter_ribo=filter_ribo,
+                marker_genes=marker_genes if marker_mode == "force" else None,
+                fill_rank=global_scores.rank(ascending=False, method="first"),
+                n_top_genes=target_k,
+                gene_nomenclature=gene_nomenclature,
+            )
+        else:
+            _clean_base = None
+
         if method == "auto":
             from ._coverage import _run_auto_dual_track
 
-            base_genes = _top_genes_from_scores(global_scores, target_k)
+            base_genes = (
+                _clean_base if _clean_base is not None else _top_genes_from_scores(global_scores, target_k)
+            )
             do_prune_auto = bool(n_top_is_auto)
             eff_prune_z = 2.0 if opt.prune_min_z is None else float(opt.prune_min_z)
             eff_prune_min = (
@@ -835,7 +855,9 @@ def highly_variable_genes(
         elif method == "prune":
             from ._coverage import _prune_unstructured_hvgs
 
-            base_genes = _top_genes_from_scores(global_scores, target_k)
+            base_genes = (
+                _clean_base if _clean_base is not None else _top_genes_from_scores(global_scores, target_k)
+            )
             eff_prune_z = 3.0 if opt.prune_min_z is None else float(opt.prune_min_z)
             eff_prune_min = 500 if opt.prune_min_genes is None else int(opt.prune_min_genes)
             _progress(
@@ -921,16 +943,19 @@ def highly_variable_genes(
             else int(len({str(g) for g in marker_genes} & {str(g) for g in selected}))
         )
 
-        selected, gene_filter_info = _apply_gene_filters(
-            selected,
-            adata.var_names,
-            filter_mito=filter_mito,
-            filter_ribo=filter_ribo,
-            marker_genes=marker_genes if marker_mode == "force" else None,
-            fill_rank=global_scores.rank(ascending=False, method="first"),
-            n_top_genes=n_top_for_markers,
-            gene_nomenclature=gene_nomenclature,
-        )
+        if pre_filter_info is not None:
+            gene_filter_info = pre_filter_info
+        else:
+            selected, gene_filter_info = _apply_gene_filters(
+                selected,
+                adata.var_names,
+                filter_mito=filter_mito,
+                filter_ribo=filter_ribo,
+                marker_genes=marker_genes if marker_mode == "force" else None,
+                fill_rank=global_scores.rank(ascending=False, method="first"),
+                n_top_genes=n_top_for_markers,
+                gene_nomenclature=gene_nomenclature,
+            )
         if marker_mode == "force":
             selected = _merge_markers(
                 selected,
