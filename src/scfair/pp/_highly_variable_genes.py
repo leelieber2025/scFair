@@ -53,10 +53,11 @@ _BALANCE_ALIASES = {
     None: "append",
     "append": "append",
     "deficit": "deficit",
+    "prune": "prune",
     "none": "none",
 }
 
-BalanceMethod = Literal["append", "deficit", "none"]
+BalanceMethod = Literal["append", "deficit", "prune", "none"]
 
 # Auto strategies accepted by the product entry point.
 _AUTO_STRATEGIES = frozenset({"auto", "structure"})
@@ -174,8 +175,9 @@ def highly_variable_genes(
     balance_method
         ``"append"`` (default): keep global top-``k``, then add the next
         ``append_budget`` genes from the **same** ranking (``top-(k+m)``).
-        ``"deficit"``: per-cluster minimum marker quota — top up only clusters
-        whose specific markers are under-represented in top-``k`` (configured
+        ``"prune"``: drop unstructured white-noise HVGs from top-``k`` using
+        analytical kNN Moran's I permutation-null Z-scores (``Z < prune_min_z``).
+        ``"deficit"``: water-filling per-cluster minimum marker quota (configured
         via ``HVGOptions.deficit_*``).
         ``"none"``: top-``k`` only (scanpy-like fixed list size).
     mode
@@ -326,7 +328,7 @@ def highly_variable_genes(
     if balance_method not in _BALANCE_ALIASES:
         raise ValueError(
             f"Unknown balance_method={balance_method!r}. "
-            "Use 'append' (same-rank cutoff tail), 'deficit' (per-cluster quota), or 'none' (top-k only)."
+            "Use 'append', 'prune', 'deficit', or 'none'."
         )
     method = _BALANCE_ALIASES[balance_method]
 
@@ -547,6 +549,7 @@ def highly_variable_genes(
 
         append_meta: dict[str, Any] | None = None
         deficit_meta: dict[str, Any] | None = None
+        prune_meta: dict[str, Any] | None = None
         n_top_base: int | None = None
         selected: list[str]
         selection_tag = "global"
@@ -711,6 +714,29 @@ def highly_variable_genes(
                 score_type = "global_variability_plus_append"
                 n_top_base = int(n_final)
                 n_top_for_markers = int(len(selected))
+            elif method == "prune":
+                from ._coverage import _prune_unstructured_hvgs
+
+                base_genes = _top_genes_from_scores(global_scores, n_final)
+                _progress(
+                    show,
+                    "auto: base list k=%d, pruning unstructured noise HVGs (Z < %.1f)...",
+                    n_final,
+                    float(opt.prune_min_z),
+                )
+                selected, prune_meta = _prune_unstructured_hvgs(
+                    adata,
+                    base_genes,
+                    counts_layer=counts_layer,
+                    min_z=float(opt.prune_min_z),
+                    min_genes=int(opt.prune_min_genes),
+                    batch_key=batch_key,
+                    random_state=random_state,
+                )
+                selection_tag = "hvg_base_pruned_noise"
+                score_type = "global_variability_pruned"
+                n_top_base = int(n_final)
+                n_top_for_markers = int(len(selected))
             elif method == "deficit":
                 from ._coverage import _augment_deficit_genes
 
@@ -730,6 +756,11 @@ def highly_variable_genes(
                     pool_size=int(opt.deficit_pool),
                     min_logfc=float(opt.deficit_min_logfc),
                     max_padj=float(opt.deficit_max_padj),
+                    min_in_pct=float(opt.deficit_min_in_pct),
+                    min_pct_diff=float(opt.deficit_min_pct_diff),
+                    max_out_pct=float(opt.deficit_max_out_pct),
+                    filter_mito=True,
+                    filter_ribo=True,
                     min_cluster_cells=int(opt.deficit_min_cells),
                     max_added=opt.deficit_max_added,
                     batch_key=batch_key,
@@ -757,12 +788,17 @@ def highly_variable_genes(
                 "pool_realign": (
                     "append_secondary_hvg"
                     if method == "append"
-                    else ("cluster_deficit_quota" if method == "deficit" else "none")
+                    else (
+                        "cluster_deficit_quota"
+                        if method == "deficit"
+                        else ("prune_unstructured_noise" if method == "prune" else "none")
+                    )
                 ),
                 "n_top_after_realign": int(len(selected)),
                 "append": append_meta if method == "append" else None,
                 "append_budget_info": append_budget_info,
                 "deficit": deficit_meta if method == "deficit" else None,
+                "prune": prune_meta if method == "prune" else None,
             }
             if structure_detail.get("fallback_reason"):
                 auto_meta["fallback_reason"] = structure_detail["fallback_reason"]
@@ -775,6 +811,29 @@ def highly_variable_genes(
                 )
                 selection_tag = "hvg_base_plus_secondary_append"
                 score_type = "global_variability_plus_append"
+                n_top_base = int(n_top_request)
+                n_top_for_markers = int(len(selected))
+            elif method == "prune":
+                from ._coverage import _prune_unstructured_hvgs
+
+                base_genes = _top_genes_from_scores(global_scores, n_top_request)
+                _progress(
+                    show,
+                    "fixed k=%d, pruning unstructured noise HVGs (Z < %.1f)...",
+                    n_top_request,
+                    float(opt.prune_min_z),
+                )
+                selected, prune_meta = _prune_unstructured_hvgs(
+                    adata,
+                    base_genes,
+                    counts_layer=counts_layer,
+                    min_z=float(opt.prune_min_z),
+                    min_genes=int(opt.prune_min_genes),
+                    batch_key=batch_key,
+                    random_state=random_state,
+                )
+                selection_tag = "hvg_base_pruned_noise"
+                score_type = "global_variability_pruned"
                 n_top_base = int(n_top_request)
                 n_top_for_markers = int(len(selected))
             elif method == "deficit":
@@ -796,6 +855,11 @@ def highly_variable_genes(
                     pool_size=int(opt.deficit_pool),
                     min_logfc=float(opt.deficit_min_logfc),
                     max_padj=float(opt.deficit_max_padj),
+                    min_in_pct=float(opt.deficit_min_in_pct),
+                    min_pct_diff=float(opt.deficit_min_pct_diff),
+                    max_out_pct=float(opt.deficit_max_out_pct),
+                    filter_mito=True,
+                    filter_ribo=True,
                     min_cluster_cells=int(opt.deficit_min_cells),
                     max_added=opt.deficit_max_added,
                     batch_key=batch_key,
@@ -864,7 +928,7 @@ def highly_variable_genes(
             "n_top_genes_request": n_top_genes if not n_top_is_auto else str(n_top_genes),
             "n_top_genes_used": (
                 int(n_top_base)
-                if method in ("append", "deficit") and n_top_base is not None
+                if method in ("append", "deficit", "prune") and n_top_base is not None
                 else n_top_for_markers
             ),
             "n_top_min": int(n_top_min),
@@ -882,6 +946,7 @@ def highly_variable_genes(
             "append_budget_info": append_budget_info if method == "append" else None,
             "append": append_meta if method == "append" else None,
             "deficit": deficit_meta if method == "deficit" else None,
+            "prune": prune_meta if method == "prune" else None,
             "selection": selection_tag,
             "score_type": score_type,
             "scfair_score_note": (
@@ -985,6 +1050,20 @@ def highly_variable_genes(
 
         if method == "none":
             _progress(show, "done: %d genes (global HVG, no clustering).", len(selected))
+        elif method == "prune":
+            n_base = int(n_top_base) if n_top_base is not None else len(selected)
+            n_pruned = (
+                int(prune_meta["n_pruned"])
+                if isinstance(prune_meta, dict) and "n_pruned" in prune_meta
+                else max(0, n_base - len(selected))
+            )
+            _progress(
+                show,
+                "done: %d genes (%d base - %d pruned noise).",
+                len(selected),
+                n_base,
+                n_pruned,
+            )
         elif method == "deficit":
             n_base = int(n_top_base) if n_top_base is not None else len(selected)
             n_extra = (
@@ -1038,11 +1117,17 @@ def highly_variable_genes(
                 adata,
                 base_key="highly_variable",
                 method=opt.coverage_method,  # type: ignore[arg-type]
+                contrast=opt.coverage_contrast,  # type: ignore[arg-type]
                 min_markers_per_cluster=int(opt.coverage_quota),
                 pool_size=int(opt.deficit_pool),
                 max_added=opt.coverage_max_added,
                 min_logfc=float(opt.deficit_min_logfc),
                 max_padj=float(opt.deficit_max_padj),
+                min_in_pct=float(opt.deficit_min_in_pct),
+                min_pct_diff=float(opt.deficit_min_pct_diff),
+                max_out_pct=float(opt.deficit_max_out_pct),
+                filter_mito=True,
+                filter_ribo=True,
                 min_cluster_cells=int(opt.deficit_min_cells),
                 batch_key=batch_key,
                 layer=counts_layer,
@@ -1052,6 +1137,17 @@ def highly_variable_genes(
             if not inplace and cov_res is not None and result is not None:
                 for col in cov_res.columns:
                     result[col] = cov_res[col].to_numpy()
+            if subset and inplace:
+                n_cov_added = int(adata.var["highly_variable_coverage_added"].sum())
+                warnings.warn(
+                    f"subset=True subsets adata to 'highly_variable' (Track A), "
+                    f"which drops the {n_cov_added} Track B gene(s) added in "
+                    "'highly_variable_coverage'. Use subset=False and subset "
+                    "manually with adata[:, adata.var['highly_variable_coverage']] "
+                    "if you want to keep coverage genes.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         _restore_or_drop_internal_layers(adata, _hvg_snap)
 

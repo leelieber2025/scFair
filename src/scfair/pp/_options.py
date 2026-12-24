@@ -69,20 +69,28 @@ class HVGOptions:
     append_budget: int | None = None
 
     # Per-cluster minimum marker quota settings for ``balance_method="deficit"``
-    # (Track A) — top up only deprived clusters until each has at least
-    # ``deficit_quota`` of its top ``deficit_pool`` specific markers.
+    # (Track A) — water-filling max-min top-up with detection-rate specificity gates.
     deficit_quota: int = 25
     deficit_pool: int = 50
     deficit_min_logfc: float = 0.5
     deficit_max_padj: float = 0.05
+    deficit_min_in_pct: float = 0.20
+    deficit_min_pct_diff: float = 0.10
+    deficit_max_out_pct: float = 0.50
     deficit_min_cells: int = 10
     deficit_max_added: int | None = 500
+
+    # Unstructured noise pruning settings for ``balance_method="prune"`` (Track A):
+    # drop HVGs whose kNN Moran's I permutation-null Z-score < ``prune_min_z``.
+    prune_min_z: float = 3.0
+    prune_min_genes: int = 500
 
     # Optional Track B fair marker-coverage mask (``highly_variable_coverage``)
     # computed in the same call. Keeps ``highly_variable`` clean for PCA while
     # providing a superset mask for subsetting, annotation, scVI, or gene panels.
     coverage: bool = False
     coverage_method: str = "deficit"
+    coverage_contrast: str = "rest"
     coverage_quota: int = 35
     coverage_max_added: int | None = 500
 
