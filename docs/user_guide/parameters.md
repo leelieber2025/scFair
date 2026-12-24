@@ -7,10 +7,10 @@ Main arguments of {func}`scfair.pp.highly_variable_genes` and
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| `n_top_genes` | `"auto"` | `"auto"` enables conservative decoy-calibrated noise pruning on Track A (from a 2000-gene base, capped at 30% pruned, floor 1000). Pass an `int` (e.g. `2000`) to lock Track A to that exact count. Pass `"structure"` for the legacy multi-seed 3D-density estimator. |
+| `n_top_genes` | `"auto"` | `"auto"` (or `"structure"`) estimates a geometry-aware base size `k` from multi-seed 3D density valleys and stability. Pass an `int` (e.g. `2000`) to fix the base size and skip structure estimation. |
 | `flavor` | `"seurat_v3"` | Global ranking; same family as scanpy (`"seurat_v3"`, `"seurat_v3_paper"`, `"seurat"`, `"cell_ranger"`, `"pearson_residuals"`) |
 | `layer` | `None` | Counts layer. Default uses existing `layers["counts"]` or stages counts internally (`store_raw=True` writes `layers["counts"]`) |
-| `balance_method` | `"auto"` | `"auto"` (single-pass dual-track: Track A + Track B), `"none"` (exact global `top-k`), `"prune"` (explicit Moran-Z pruning), `"deficit"` (water-filling quota on Track A), or `"append"` (legacy same-rank `top-(k+m)` tail) |
+| `balance_method` | `"auto"` | `"auto"` (unified single-mask: base `k` + gated `round_robin` fair markers up to `200`), `"none"` (exact global `top-k`), `"deficit"` (water-filling quota), `"prune"` (decoy-calibrated Moran-Z pruning), or `"append"` (legacy same-rank `top-(k+m)` tail) |
 | `mode` | `"auto"` | Preset used only when `n_top_genes="structure"` (warns if passed with other modes) |
 | `marker_genes` / `marker_mode` | `None` | Optional forced markers (included in both Track A and Track B) |
 | `diagnose` | `True` | Tips in `uns`; does not change the gene list |
@@ -43,10 +43,10 @@ scf.pp.highly_variable_genes(
 | `prune_min_z` | `None` | Minimum Moran's I Z-score floor for `"auto"` (`2.0`) and `"prune"` (`3.0`). Effective threshold is `max(prune_min_z, empirical_null_q95)` from permuted decoy genes. |
 | `prune_min_genes` | `None` | Minimum Track A genes retained after pruning (`"auto"`: `1000`, `"prune"`: `500`). |
 | `coverage` | `False` | Compute Track B (`highly_variable_coverage`) even when `balance_method` is `"none"`, `"prune"`, `"deficit"`, or `"append"` (always on under `"auto"`). |
-| `coverage_method` | `"deficit"` | Track B allocation rule: `"deficit"` (water-filling max-min quota), `"strict"` (top-`quota` per cluster), or `"round_robin"`. |
-| `coverage_contrast` | `"rest"` | Track B marker contrast: `"rest"`, `"nearest"` (nearest sister cluster on the kNN graph), or `"both"`. |
-| `coverage_quota` | `35` | Target number of specific markers per cluster in Track B (from a pool of 50). |
-| `coverage_max_added` | `500` | Maximum Track B genes added beyond Track A (`None` for uncapped). |
+| `coverage_method` | `"round_robin"` | Fair marker allocation rule for `"auto"` / `coverage=True`: `"round_robin"` (default), `"deficit"` (water-filling max-min quota), or `"strict"`. |
+| `coverage_contrast` | `"rest"` | Marker contrast: `"rest"`, `"nearest"` (nearest sister cluster on the kNN graph), or `"both"`. |
+| `coverage_quota` | `35` | Target number of specific markers per cluster when `coverage_method` is `"deficit"` or `"strict"` (from a pool of 50). |
+| `coverage_max_added` | `200` | Maximum specific markers added beyond base `k` (`None` for uncapped). |
 
 ### Batch, filtering, and general options
 

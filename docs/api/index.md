@@ -8,9 +8,9 @@ Public surface: the names below, plus `scfair.__version__`. Everything else
 in `scfair.pp` is an implementation detail.
 
 Signatures come from the source docstrings. Defaults are
-`n_top_genes="auto"` and `balance_method="auto"` (single-pass dual-track:
-Track A `highly_variable` with noise pruning + Track B
-`highly_variable_coverage` with fair marker coverage). Usage:
+`n_top_genes="auto"` (geometry-aware density-peak base `k`) and
+`balance_method="auto"` (unified single-mask `highly_variable` with gated
+`round_robin` fair marker coverage, cap 200). Usage:
 {doc}`../quickstart`, {doc}`../user_guide/method`.
 
 ## Preprocessing (`scfair.pp`)

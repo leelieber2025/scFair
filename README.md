@@ -12,19 +12,27 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21761251.svg)](https://doi.org/10.5281/zenodo.21761251)
 [![bioRxiv](https://img.shields.io/badge/bioRxiv-preprint-b31b1b)](https://www.biorxiv.org/content/10.64898/2026.08.08.743679v1)
 
-**scFair** provides **dual-track highly variable gene (HVG) selection** for
-single-cell RNA-seq in a single call, separating clean PCA/clustering geometry
-from fair subpopulation marker coverage:
+**scFair** provides **geometry-aware, fair highly variable gene (HVG) selection**
+for single-cell RNA-seq in a single unified `adata.var["highly_variable"]` mask:
 
-| Track | `adata.var` column | What scFair does |
-|-------|--------------------|------------------|
-| **Track A: PCA / clustering HVGs** | `highly_variable` *(Scanpy default)* | Default **`n_top_genes="auto", balance_method="auto"`** runs a single lightweight PCA+kNN pass and conservatively prunes unstructured white-noise HVGs using empirical decoy-null calibrated Moran's I Z-scores (`max(2.0, null_q95)`, max 30% pruned). Pass an integer (e.g. `n_top_genes=2000`) to strictly lock the Track A count. |
-| **Track B: Fair marker coverage** | `highly_variable_coverage` *(superset of Track A)* | Computed in the same pass (or standalone via `scf.pp.select_coverage_genes`). Uses water-filling max-min quotas with detection-rate (`in ≥ 20%`, `diff ≥ 10%`, `out ≤ 50%`), mito/ribo exclusion, and cross-batch matched consistency to retain specific markers for every discovered subpopulation without distorting PCA. |
+1. **Autonomous geometry-aware base size `k` (`n_top_genes="auto"`)**: estimates
+   how many genes the dataset's embedding structure actually requires from
+   multi-seed 3D density valleys and cluster stability (e.g., `k = 500–1,000` on
+   compact datasets, `2,000` on standard maps, or `2,100–4,000+` on diffuse
+   mixtures) instead of hardcoding `2,000`.
+2. **Gated fair marker coverage (`balance_method="auto"` default)**: adds up to
+   `200` cluster-specific markers via `round_robin` directly into
+   `adata.var["highly_variable"]`, gated by detection-rate specificity
+   (`in ≥ 20%`, `diff ≥ 10%`, `out ≤ 50%`), mitochondrial/ribosomal exclusion
+   (`0` mito/ribo added), and cross-batch matched consistency, with an HDF5-safe
+   audit table in `adata.uns["scfair"]["coverage"]["cluster_summary"]`.
 
-Explicit `balance_method` modes remain available: `"auto"` (default dual-track),
-`"none"` (pure top-`k`), `"prune"` (Moran-Z noise pruning), `"deficit"`
-(per-cluster quota inside Track A), and `"append"` (same-rank `top-(k+m)`).
-Use `n_top_genes="structure"` for the 3D-density structure estimator.
+Explicit `balance_method` modes remain available: `"auto"` (default unified
+fair coverage), `"none"` (pure top-`k`), `"deficit"` (water-filling per-cluster
+quota), `"prune"` (decoy-calibrated Moran-Z noise pruning), and `"append"`
+(same-rank `top-(k+m)`). Pass `HVGOptions(coverage=True)` or call
+`scf.pp.select_coverage_genes` to build a separate `highly_variable_coverage`
+mask.
 
 Optional: **`estimate_n_populations`** counts populations from a 3D density
 field after `sc.pp.neighbors`. It works best on well-separated data with up to
@@ -66,27 +74,25 @@ sc.pp.neighbors(adata)
 sc.tl.leiden(adata, flavor="igraph", n_iterations=2, directed=False)
 ```
 
-Default path: single-pass dual-track **`auto`** (writes both
-`adata.var["highly_variable"]` for PCA/clustering and
-`adata.var["highly_variable_coverage"]` for fair marker coverage, plus an
-HDF5-safe per-cluster audit table in
+Default path: unified **`auto`** (autonomous geometry-aware base `k` + gated
+fair marker coverage written directly into `adata.var["highly_variable"]`, plus
+an HDF5-safe per-cluster audit table in
 `adata.uns["scfair"]["coverage"]["cluster_summary"]`). Read
 `adata.uns["scfair"]["hvg"]["auto_message"]` for a one-line summary.
 
-Locked Track A length (strictly returns 2000 genes in `highly_variable` plus
-Track B coverage):
+Locked base `k` (2000 base genes + up to 200 gated specific markers):
 
 ```python
 scf.pp.highly_variable_genes(adata, n_top_genes=2000)
 ```
 
-Pure top-`k` (no pruning, no coverage track):
+Pure top-`k` (exact 2000 genes, no fair marker additions):
 
 ```python
 scf.pp.highly_variable_genes(adata, n_top_genes=2000, balance_method="none")
 ```
 
-Standalone Track B coverage after your own clustering (e.g. Leiden):
+Standalone coverage mask after your own clustering (e.g. Leiden):
 
 ```python
 scf.pp.select_coverage_genes(adata, groupby="leiden", batch_key="donor")
@@ -102,7 +108,7 @@ print(est.n_populations, est.confidence)
 
 ## Status
 
-**1.0.0.** Import as `import scfair as scf` and use names in
+**1.0.1.** Import as `import scfair as scf` and use names in
 `scfair.__all__` and `scf.pp`. See the
 [API reference](https://scfair.readthedocs.io/en/latest/api/index.html).
 

@@ -426,11 +426,10 @@ def highly_variable_genes(
 
         auto_meta: dict[str, Any] | None = None
         n_top_is_auto = not isinstance(n_top_genes, (int, np.integer))
-        # Fast single-pass auto dual-track skips 3-seed 3D-UMAP when n_top_genes=='auto'
-        # and balance_method=='auto'. Passing n_top_genes=='structure' always runs 3D-UMAP.
-        use_structure_auto = bool(
-            n_top_is_auto and not (str(n_top_genes) == "auto" and method == "auto")
-        )
+        # Restore geometry-aware density-peak estimation whenever n_top_genes is
+        # 'auto' or 'structure' so base k adapts to data structure instead of
+        # hardcoding 2000. Pass an explicit integer n_top_genes=2000 to skip it.
+        use_structure_auto = bool(n_top_is_auto)
         _mode_arg = str(mode or "auto").lower().strip()
         if (
             not use_structure_auto
@@ -439,14 +438,21 @@ def highly_variable_genes(
         ):
             warnings.warn(
                 f"mode={mode!r} has no effect on gene selection unless "
-                "n_top_genes='structure' (or n_top_genes='auto' with balance_method!='auto').",
+                "n_top_genes is 'auto' or 'structure'.",
                 UserWarning,
                 stacklevel=2,
             )
         if not use_structure_auto and structure_n_seeds_opt is not None:
             warnings.warn(
                 f"structure_n_seeds={structure_n_seeds_opt} has no effect on this path "
-                "(only used when the 3D-density structure estimator runs, e.g. n_top_genes='structure').",
+                "(only used when n_top_genes is 'auto' or 'structure').",
+                UserWarning,
+                stacklevel=2,
+            )
+        if method == "auto" and (opt.prune_min_z is not None or opt.prune_min_genes is not None):
+            warnings.warn(
+                "prune_min_z / prune_min_genes are ignored under unified balance_method='auto' "
+                "(only used when balance_method='prune').",
                 UserWarning,
                 stacklevel=2,
             )
@@ -579,7 +585,6 @@ def highly_variable_genes(
         append_meta: dict[str, Any] | None = None
         deficit_meta: dict[str, Any] | None = None
         prune_meta: dict[str, Any] | None = None
-        auto_cov_genes: list[str] | None = None
         auto_cov_meta: dict[str, Any] | None = None
         n_top_base: int | None = None
         selected: list[str]
@@ -755,7 +760,7 @@ def highly_variable_genes(
         # Single unified balance-method dispatch (no duplicated branches)
         assert global_scores is not None
         pre_filter_info: dict[str, Any] | None = None
-        if method in ("auto", "prune") and (filter_mito or filter_ribo):
+        if method == "prune" and (filter_mito or filter_ribo):
             # Apply mito/ribo filtering BEFORE noise pruning so refilling from
             # global rank never pulls pruned noise genes back into the list.
             _raw_base = _top_genes_from_scores(global_scores, target_k)
@@ -773,39 +778,25 @@ def highly_variable_genes(
             _clean_base = None
 
         if method == "auto":
-            from ._coverage import _run_auto_dual_track
+            from ._coverage import _augment_deficit_genes
 
-            base_genes = (
-                _clean_base if _clean_base is not None else _top_genes_from_scores(global_scores, target_k)
-            )
-            do_prune_auto = bool(n_top_is_auto)
-            eff_prune_z = 2.0 if opt.prune_min_z is None else float(opt.prune_min_z)
-            eff_prune_min = (
-                min(1000, len(base_genes))
-                if opt.prune_min_genes is None
-                else int(opt.prune_min_genes)
-            )
+            base_genes = _top_genes_from_scores(global_scores, target_k)
             _progress(
                 show,
-                "auto dual-track (base k=%d, prune=%s, coverage=%s/%s)...",
+                "unified fair selection (base k=%d, method=%s, contrast=%s, max_added=%s)...",
                 target_k,
-                "on" if do_prune_auto else "off(fixed-int)",
                 opt.coverage_method,
                 opt.coverage_contrast,
+                opt.coverage_max_added,
             )
-            selected, prune_meta, auto_cov_genes, auto_cov_meta = _run_auto_dual_track(
+            selected, auto_cov_meta = _augment_deficit_genes(
                 adata,
                 base_genes,
                 counts_layer=counts_layer,
-                do_prune=do_prune_auto,
-                prune_min_z=eff_prune_z,
-                prune_max_frac=0.30,
-                prune_min_genes=eff_prune_min,
-                coverage_method=opt.coverage_method,  # type: ignore[arg-type]
-                coverage_contrast=opt.coverage_contrast,  # type: ignore[arg-type]
-                coverage_quota=int(opt.coverage_quota),
-                coverage_pool=int(opt.deficit_pool),
-                coverage_max_added=opt.coverage_max_added,
+                method=opt.coverage_method,  # type: ignore[arg-type]
+                contrast=opt.coverage_contrast,  # type: ignore[arg-type]
+                min_markers_per_cluster=int(opt.coverage_quota),
+                pool_size=int(opt.deficit_pool),
                 min_logfc=float(opt.deficit_min_logfc),
                 max_padj=float(opt.deficit_max_padj),
                 min_in_pct=float(opt.deficit_min_in_pct),
@@ -814,32 +805,32 @@ def highly_variable_genes(
                 filter_mito=True,
                 filter_ribo=True,
                 min_cluster_cells=int(opt.deficit_min_cells),
+                max_added=opt.coverage_max_added,
                 batch_key=batch_key,
                 random_state=random_state,
+                warn_unmet=False,
             )
-            selection_tag = "hvg_auto_dual_track"
-            score_type = "global_variability_auto_dual_track"
+            selection_tag = "hvg_auto_fair_unified"
+            score_type = "global_variability_plus_fair_coverage"
             n_top_base = int(target_k)
             n_top_for_markers = int(len(selected))
-            _n_pr = int((prune_meta or {}).get("n_pruned") or 0)
             _n_ca = int((auto_cov_meta or {}).get("n_added") or 0)
             _n_cl = int((auto_cov_meta or {}).get("n_clusters") or 0)
-            _pca_part = (
-                f"PCA set: {len(selected)} genes ({target_k} - {_n_pr} noise)"
-                if do_prune_auto
-                else f"PCA set: {len(selected)} genes (fixed top-{target_k})"
+            _base_label = f"structure k={target_k}" if use_structure_auto else f"fixed k={target_k}"
+            _auto_msg_uni = (
+                f"Unified HVG set: {len(selected)} genes ({_base_label} + {_n_ca} specific markers "
+                f"across {_n_cl} clusters via {opt.coverage_method}; 0 mito/ribo added)."
             )
-            _auto_msg_dual = (
-                f"{_pca_part}; coverage set: {len(selected) + _n_ca} genes "
-                f"(+{_n_ca} specific markers across {_n_cl} clusters; 0 mito/ribo added)."
-            )
-            if auto_meta is None:
+            if isinstance(auto_meta, dict):
+                auto_meta["message"] = _auto_msg_uni
+                auto_meta["coverage_n_added"] = _n_ca
+                auto_meta["coverage_n_clusters"] = _n_cl
+            else:
                 auto_meta = {
-                    "strategy": "auto_dual_track",
+                    "strategy": "auto_fair_unified",
                     "n_top_selected": int(len(selected)),
                     "n_base_candidate": int(target_k),
-                    "message": _auto_msg_dual,
-                    "prune": prune_meta,
+                    "message": _auto_msg_uni,
                     "coverage_n_added": _n_ca,
                     "coverage_n_clusters": _n_cl,
                 }
@@ -1182,40 +1173,22 @@ def highly_variable_genes(
         )
 
         if method == "auto" and auto_cov_meta is not None:
-            # Write Track B coverage computed in the same single-pass graph build,
-            # ensuring strict superset of final Track A `selected` (after filters/markers).
-            final_sel_set = {str(g) for g in selected}
-            cov_added_clean = [
-                g for g in (auto_cov_meta.get("added_genes") or []) if g not in final_sel_set
-            ]
-            cov_added_set = set(cov_added_clean)
-            cov_total_set = final_sel_set | cov_added_set
-            var_names_str = [str(g) for g in adata.var_names]
-            cov_mask = np.array([g in cov_total_set for g in var_names_str], dtype=bool)
-            added_mask = np.array([g in cov_added_set for g in var_names_str], dtype=bool)
-            if not inplace and result is not None:
-                result["highly_variable_coverage"] = cov_mask
-                result["highly_variable_coverage_added"] = added_mask
-            elif inplace:
-                adata.var["highly_variable_coverage"] = cov_mask
-                adata.var["highly_variable_coverage_added"] = added_mask
+            # Unified single-mask default: fair markers are already inside
+            # `adata.var["highly_variable"]`. Store the HDF5-safe audit table
+            # in `uns["scfair"]["coverage"]` and clear any stale dual-track cols.
+            if inplace:
+                stale_cols = [
+                    c
+                    for c in ("highly_variable_coverage", "highly_variable_coverage_added")
+                    if c in adata.var.columns
+                ]
+                if stale_cols:
+                    adata.var.drop(columns=stale_cols, inplace=True)
                 cov_store = dict(auto_cov_meta)
                 cov_store["base_key"] = "highly_variable"
-                cov_store["key_added"] = "highly_variable_coverage"
-                cov_store["added_genes"] = cov_added_clean
-                cov_store["n_added"] = len(cov_added_clean)
-                cov_store["n_total"] = len(cov_total_set)
+                cov_store["key_added"] = "highly_variable"
+                cov_store["n_total"] = int(len(selected))
                 adata.uns[UNS_KEY]["coverage"] = cov_store
-                if subset and len(cov_added_clean) > 0:
-                    warnings.warn(
-                        f"subset=True subsets adata to 'highly_variable' (Track A), "
-                        f"which drops the {len(cov_added_clean)} Track B gene(s) added in "
-                        "'highly_variable_coverage'. Use subset=False and subset "
-                        "manually with adata[:, adata.var['highly_variable_coverage']] "
-                        "if you want to keep coverage genes.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
         elif bool(opt.coverage):
             from ._coverage import select_coverage_genes
 

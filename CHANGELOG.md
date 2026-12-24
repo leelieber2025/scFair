@@ -2,6 +2,38 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.0.1] - 2026-12-24
+
+### Changed
+
+- **Unified single-mask default (`n_top_genes="auto", balance_method="auto"`)**:
+  `scf.pp.highly_variable_genes(adata)` now writes ONE unified mask directly
+  into `adata.var["highly_variable"]` (no Track A / Track B split in the
+  default path), combining two complementary mechanisms:
+  1. **Autonomous geometry-aware base size `k`** (`estimate_n_top_structure`):
+     restores multi-seed density-valley structure estimation as the default
+     for `n_top_genes="auto"` instead of hardcoding 2,000, with unsupervised
+     Leiden cluster count (`n_leiden >= 5`) enabling the true short-list
+     branch (`k = 500`) on well-separated multi-core datasets without needing
+     ground-truth labels.
+  2. **Gated fair marker coverage (`round_robin`, cap `200`)**: replaces blind
+     same-rank `append` with detection-rate specificity gates (`in >= 20%`,
+     `diff >= 10%`, `out <= 50%`), mitochondrial/ribosomal exclusion (`0`
+     mito/ribo added), and cross-batch matched consistency directly inside
+     `adata.var["highly_variable"]`, while recording the HDF5-safe per-cluster
+     audit table in `adata.uns["scfair"]["coverage"]["cluster_summary"]`.
+- **Standalone / explicit modes retained**: `scf.pp.select_coverage_genes`,
+  `HVGOptions(coverage=True)`, `balance_method="none"`, `"prune"` (with
+  empirical decoy-null calibration), `"deficit"`, and `"append"` remain
+  available.
+
+### Fixed
+
+- Fixed a `ValueError` (`cannot specify integer bins when input data contains
+  infinity`) in `estimate_n_top_structure` on non-integer linear float count
+  matrices by automatically applying `normalize_total` + `log1p` before
+  `flavor="seurat"` when `max(X) > 50`.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added

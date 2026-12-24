@@ -86,14 +86,16 @@ class HVGOptions:
     prune_min_z: float | None = None
     prune_min_genes: int | None = None
 
-    # Optional Track B fair marker-coverage mask (``highly_variable_coverage``)
-    # computed in the same call. Keeps ``highly_variable`` clean for PCA while
-    # providing a superset mask for subsetting, annotation, scVI, or gene panels.
+    # Fair marker-coverage augmentation settings (used directly in unified
+    # single-mask ``balance_method="auto"`` and optional ``coverage=True``).
+    # Default ``round_robin`` with cap 200 (0 mito/ribo, detection-rate gated,
+    # cross-batch matched). Set ``coverage=True`` to also write a separate
+    # ``highly_variable_coverage`` mask when using ``balance_method="none"`` / ``"prune"``.
     coverage: bool = False
-    coverage_method: str = "deficit"
+    coverage_method: str = "round_robin"
     coverage_contrast: str = "rest"
     coverage_quota: int = 35
-    coverage_max_added: int | None = 500
+    coverage_max_added: int | None = 200
 
     # Opt-in: keep a full raw-count sidecar in ``uns['scfair']['raw_snapshot']``
     # after HVG. Restore with :func:`~scfair.pp.restore_raw_counts`. Default False.

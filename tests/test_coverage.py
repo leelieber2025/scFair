@@ -273,7 +273,7 @@ def test_batch_key_blocks_single_donor_genes_supervised_and_unsupervised():
                 options=HVGOptions(batch_key="donor", coverage_quota=10, deficit_pool=20),
                 diagnose=False,
             )
-        added_u = set(ad_u.var_names[ad_u.var["highly_variable_coverage_added"]])
+        added_u = set(ad_u.uns["scfair"]["coverage"]["added_genes"])
         assert len(added_u & donor_only) == 0
 
 
@@ -377,19 +377,20 @@ def test_balance_method_prune_drops_noise_preserves_markers():
 
 
 def test_default_auto_fixed_int_stale_cleanup_and_option_warnings():
-    """Verify: (1) default auto works; (2) fixed int strictly preserves exact count;
-    (3) repeated call with balance_method='none' clears stale coverage columns/uns;
-    (4) ignored options in auto emit UserWarning and explicit coverage/prune options are honored."""
+    """Verify: (1) default unified auto adds gated fair markers directly into highly_variable;
+    (2) balance_method='none' strictly returns exact count and clears stale coverage uns;
+    (3) ignored options in auto emit UserWarning and explicit coverage options are honored."""
     adata = _make_clustered_counts(
         n_clusters=4, cells_per_cluster=45, n_genes=300, markers_per_cluster=12
     )
-    # 1. Fixed int n_top_genes=60 under default balance_method='auto' strictly returns 60 in Track A
+    # 1. Unified single-mask balance_method='auto' writes directly into highly_variable
     scf.pp.highly_variable_genes(adata, n_top_genes=60, diagnose=False)
-    assert int(adata.var["highly_variable"].sum()) == 60
-    assert "highly_variable_coverage" in adata.var.columns
+    assert int(adata.var["highly_variable"].sum()) >= 60
+    assert "highly_variable_coverage" not in adata.var.columns
+    assert "coverage" in adata.uns["scfair"]
     assert "0 mito/ribo added" in str(adata.uns["scfair"]["hvg"]["auto_message"])
 
-    # 2. Repeated call with balance_method='none' clears stale coverage columns & uns
+    # 2. Repeated call with balance_method='none' strictly returns exact count & clears coverage uns
     scf.pp.highly_variable_genes(adata, n_top_genes=100, balance_method="none", diagnose=False)
     assert int(adata.var["highly_variable"].sum()) == 100
     assert "highly_variable_coverage" not in adata.var.columns
@@ -401,20 +402,20 @@ def test_default_auto_fixed_int_stale_cleanup_and_option_warnings():
         scf.pp.highly_variable_genes(
             adata, n_top_genes=60, options=HVGOptions(append_budget=10), diagnose=False
         )
-    with pytest.warns(UserWarning, match="structure_n_seeds"):
+    with pytest.warns(UserWarning, match="prune_min_z"):
         scf.pp.highly_variable_genes(
-            adata, options=HVGOptions(structure_n_seeds=2), diagnose=False
+            adata, n_top_genes=60, options=HVGOptions(prune_min_z=3.0), diagnose=False
         )
 
-    # 4. Explicit coverage_method / coverage_contrast are honored in auto
+    # 4. Explicit coverage_method / coverage_contrast / max_added are honored in auto
     scf.pp.highly_variable_genes(
         adata,
         n_top_genes=60,
-        options=HVGOptions(coverage_method="round_robin", coverage_contrast="both", coverage_max_added=15),
+        options=HVGOptions(coverage_method="deficit", coverage_contrast="both", coverage_max_added=15),
         diagnose=False,
     )
     cov_meta = adata.uns["scfair"]["coverage"]
-    assert cov_meta["method"] == "round_robin"
+    assert cov_meta["method"] == "deficit"
     assert cov_meta["contrast"] == "both"
     assert cov_meta["n_added"] <= 15
 

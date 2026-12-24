@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "scfair"
 dynamic = ["version"]
-description = "Single-pass dual-track HVG selection for single-cell RNA-seq: clean PCA gene sets plus fair subpopulation marker coverage"
+description = "Geometry-aware HVG selection for scRNA-seq: autonomous density-structure gene budgets plus gated fair subpopulation marker coverage"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

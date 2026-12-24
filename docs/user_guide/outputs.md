@@ -4,9 +4,9 @@
 
 | Column | Meaning |
 |--------|---------|
-| `highly_variable` | **Track A** gene mask (used by `sc.tl.pca`, neighbors, Leiden, UMAP) |
-| `highly_variable_coverage` | **Track B** fair marker-coverage superset mask (always written in `balance_method="auto"` or when `HVGOptions(coverage=True)` / `select_coverage_genes` is called; cleared on non-coverage calls) |
-| `highly_variable_coverage_added` | Boolean mask of genes added by Track B beyond Track A |
+| `highly_variable` | Unified HVG mask (autonomous base `k` + gated fair markers; used by `sc.tl.pca`, neighbors, Leiden, UMAP, and `subset=True`) |
+| `highly_variable_coverage` | Optional separate coverage mask (written only when `HVGOptions(coverage=True)` or `select_coverage_genes` is called) |
+| `highly_variable_coverage_added` | Optional boolean mask of genes added by `select_coverage_genes` / `coverage=True` |
 | `highly_variable_rank` | Rank among Track A selected genes; **NaN** if not selected |
 | `scfair_score` | Score used for global ranking (`uns["scfair"]["hvg"]["scfair_score_note"]` names the statistic, e.g. `variances_norm` for `seurat_v3`). Not a probability. |
 
