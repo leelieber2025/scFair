@@ -281,12 +281,11 @@ def explain_structure_rule(
         )
 
     def _is_true_short_no_buffer(base_branch: str) -> bool:
-        """Multi-core short_hard + enough populations (labeled or unsupervised Leiden) → keep k=500."""
-        eff_n_pops = n_types_i if n_types_i is not None else (int(nl) if np.isfinite(nl) else None)
+        """Multi-core short_hard + enough labeled types → keep k=500 (no soft buffer)."""
         return bool(
             base_branch.startswith("short_hard")
-            and eff_n_pops is not None
-            and eff_n_pops >= int(TRUE_SHORT_N_TYPES_MIN)
+            and n_types_i is not None
+            and n_types_i >= int(TRUE_SHORT_N_TYPES_MIN)
             and np.isfinite(nd)
             and nd >= float(TRUE_SHORT_ND_MIN)
         )
@@ -349,8 +348,7 @@ def explain_structure_rule(
         if skip_buffer:
             k_clip = int(k_rule)
             buf_raw = None
-            _eff_nt = int(n_types_i) if n_types_i is not None else int(nl)
-            branch_out = f"{base_branch}+no_buffer:nd{int(nd)}_ntypes{_eff_nt}"
+            branch_out = f"{base_branch}+no_buffer:nd{int(nd)}_ntypes{int(n_types_i)}"
         elif not apply_buffer:
             k_clip = int(k_rule)
             buf_raw = None
