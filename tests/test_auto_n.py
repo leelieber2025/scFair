@@ -858,7 +858,8 @@ def test_hvg_auto_structure_default():
     a.obs_names = [f"c{i}" for i in range(120)]
     scf.pp.highly_variable_genes(
         a,
-        n_top_genes="auto",
+        n_top_genes="structure",
+        balance_method="append",
         options=HVGOptions(n_top_min=10, n_top_max=40, structure_n_seeds=1, append_budget=3),
         diagnose=False,
         progress=False,

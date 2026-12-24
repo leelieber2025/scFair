@@ -271,3 +271,34 @@ def test_balance_method_prune_drops_noise_preserves_markers():
     # Every true marker present in the base top-120 must survive noise pruning
     assert (base_selected & true_markers).issubset(selected)
     assert len(selected) < len(base_selected)
+
+
+def test_default_auto_dual_track_one_liner():
+    """Zero-config scf.pp.highly_variable_genes(adata) runs single-pass auto dual-track."""
+    adata = _make_clustered_counts(
+        n_clusters=4, cells_per_cluster=45, n_genes=300, markers_per_cluster=12, with_batch=True
+    )
+    scf.pp.highly_variable_genes(adata, diagnose=True)
+    hvg_meta = adata.uns["scfair"]["hvg"]
+    assert hvg_meta["balance_method"] == "auto"
+    assert hvg_meta["selection"] == "hvg_auto_dual_track"
+    assert "PCA set:" in str(hvg_meta["auto_message"])
+    assert "highly_variable" in adata.var.columns
+    assert "highly_variable_coverage" in adata.var.columns
+    assert "highly_variable_coverage_added" in adata.var.columns
+    hv = adata.var["highly_variable"].to_numpy()
+    cov = adata.var["highly_variable_coverage"].to_numpy()
+    assert np.all(cov[hv])
+    assert isinstance(adata.uns["scfair"]["coverage"]["cluster_summary"], pd.DataFrame)
+    # Conservative 30% prune cap holds
+    pinfo = hvg_meta["prune"]
+    assert pinfo["frac_pruned"] <= 0.30 + 1e-9
+
+    # Non-inplace also returns both Track A and Track B columns
+    adata2 = _make_clustered_counts(n_clusters=3, cells_per_cluster=40, n_genes=250, markers_per_cluster=10)
+    df = scf.pp.highly_variable_genes(adata2, n_top_genes=80, inplace=False, diagnose=False)
+    assert isinstance(df, pd.DataFrame)
+    assert "highly_variable" in df.columns
+    assert "highly_variable_coverage" in df.columns
+    assert "highly_variable_coverage_added" in df.columns
+
